@@ -162,6 +162,8 @@ struct key_type {
 
 	/* internal fields */
 	atomic64_t		index_id;	/* Opaque keyring index ID */
+	atomic_t		nr_keys;	/* Number of allocated keys */
+	atomic_t		gc_pending;	/* Unreferenced keys pending GC */
 	struct list_head	link;		/* link in types list */
 	struct lock_class_key	lock_class;	/* key->sem lock class */
 } __randomize_layout;
