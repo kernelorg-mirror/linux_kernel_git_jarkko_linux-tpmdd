@@ -65,8 +65,11 @@ void complete_request_key(struct key *authkey, int error)
 
 	if (error < 0)
 		key_negate_and_link(key, key_negative_timeout, NULL, authkey);
-	else
-		key_revoke(authkey);
+
+	/* Invalidation alone leaves the target pinned by the helper's
+	 * session keyring until its task and credentials have been freed.
+	 */
+	key_revoke(authkey);
 }
 EXPORT_SYMBOL(complete_request_key);
 
