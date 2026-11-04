@@ -645,6 +645,7 @@ static void nfs4_destroy_server(struct nfs_server *server)
 	nfs4_purge_state_owners(server, &freeme);
 	nfs4_free_state_owners(&freeme);
 	kfree(server->delegation_hash_table);
+	nfs_idmap_drop_cached_request();
 }
 
 /*

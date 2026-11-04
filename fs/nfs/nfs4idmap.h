@@ -45,11 +45,22 @@ struct nfs_client;
 struct nfs_server;
 struct nfs_fattr;
 struct nfs4_string;
+struct idmap;
+struct key;
+
+extern struct key_type key_type_id_resolver;
+extern struct key_type key_type_id_resolver_legacy;
+
+struct nfs_idmap_request {
+	int (*upcall)(struct key *authkey, struct idmap *idmap);
+	struct idmap *idmap;
+};
 
 int nfs_idmap_init(void);
 void nfs_idmap_quit(void);
 int nfs_idmap_new(struct nfs_client *);
 void nfs_idmap_delete(struct nfs_client *);
+void nfs_idmap_drop_cached_request(void);
 
 void nfs_fattr_init_names(struct nfs_fattr *fattr,
 		struct nfs4_string *owner_name,

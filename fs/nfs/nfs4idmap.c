@@ -56,7 +56,6 @@
 #define NFS_UINT_MAXLEN 11
 
 static const struct cred *id_resolver_cache;
-static struct key_type key_type_id_resolver_legacy;
 
 struct idmap_legacy_upcalldata {
 	struct rpc_pipe_msg pipe_msg;
@@ -183,25 +182,10 @@ static int nfs_map_numeric_to_string(__u32 id, char *buf, size_t buflen)
 	return snprintf(buf, buflen, "%u", id);
 }
 
-static struct key_type key_type_id_resolver = {
-	.name		= "id_resolver",
-	.preparse	= user_preparse,
-	.free_preparse	= user_free_preparse,
-	.instantiate	= generic_key_instantiate,
-	.revoke		= user_revoke,
-	.destroy	= user_destroy,
-	.describe	= user_describe,
-	.read		= user_read,
-};
-
 int nfs_idmap_init(void)
 {
 	struct cred *cred;
 	struct key *keyring;
-	int ret = 0;
-
-	printk(KERN_NOTICE "NFS: Registering the %s key type\n",
-		key_type_id_resolver.name);
 
 	cred = prepare_kernel_cred(&init_task);
 	if (!cred)
@@ -213,39 +197,22 @@ int nfs_idmap_init(void)
 				KEY_USR_VIEW | KEY_USR_READ,
 				KEY_ALLOC_NOT_IN_QUOTA, NULL, NULL);
 	if (IS_ERR(keyring)) {
-		ret = PTR_ERR(keyring);
-		goto failed_put_cred;
+		put_cred(cred);
+		return PTR_ERR(keyring);
 	}
-
-	ret = register_key_type(&key_type_id_resolver);
-	if (ret < 0)
-		goto failed_put_key;
-
-	ret = register_key_type(&key_type_id_resolver_legacy);
-	if (ret < 0)
-		goto failed_reg_legacy;
 
 	set_bit(KEY_FLAG_ROOT_CAN_CLEAR, &keyring->flags);
 	cred->thread_keyring = keyring;
 	cred->jit_keyring = KEY_REQKEY_DEFL_THREAD_KEYRING;
 	id_resolver_cache = cred;
 	return 0;
-
-failed_reg_legacy:
-	unregister_key_type(&key_type_id_resolver);
-failed_put_key:
-	key_put(keyring);
-failed_put_cred:
-	put_cred(cred);
-	return ret;
 }
 
 void nfs_idmap_quit(void)
 {
 	key_revoke(id_resolver_cache->thread_keyring);
-	unregister_key_type(&key_type_id_resolver);
-	unregister_key_type(&key_type_id_resolver_legacy);
 	put_cred(id_resolver_cache);
+	key_gc_flush(&key_type_id_resolver, &key_type_id_resolver_legacy);
 }
 
 /*
@@ -276,6 +243,8 @@ static ssize_t nfs_idmap_get_desc(const char *name, size_t namelen,
 	return desclen;
 }
 
+static int nfs_idmap_legacy_upcall(struct key *authkey, struct idmap *idmap);
+
 static struct key *nfs_idmap_request_key(const char *name, size_t namelen,
 					 const char *type, struct idmap *idmap)
 {
@@ -290,9 +259,14 @@ static struct key *nfs_idmap_request_key(const char *name, size_t namelen,
 	if (!idmap->user_ns || idmap->user_ns == &init_user_ns)
 		rkey = request_key(&key_type_id_resolver, desc, "");
 	if (IS_ERR(rkey)) {
+		struct nfs_idmap_request request = {
+			.upcall = nfs_idmap_legacy_upcall,
+			.idmap = idmap,
+		};
+
 		mutex_lock(&idmap->idmap_mutex);
 		rkey = request_key_with_auxdata(&key_type_id_resolver_legacy,
-						desc, NULL, "", 0, idmap);
+						desc, NULL, "", 0, &request);
 		mutex_unlock(&idmap->idmap_mutex);
 	}
 	if (!IS_ERR(rkey))
@@ -392,7 +366,6 @@ static const match_table_t nfs_idmap_tokens = {
 	{ Opt_find_err, NULL }
 };
 
-static int nfs_idmap_legacy_upcall(struct key *, void *);
 static ssize_t idmap_pipe_downcall(struct file *, const char __user *,
 				   size_t);
 static void idmap_release_pipe(struct inode *);
@@ -403,18 +376,6 @@ static const struct rpc_pipe_ops idmap_upcall_ops = {
 	.downcall	= idmap_pipe_downcall,
 	.release_pipe	= idmap_release_pipe,
 	.destroy_msg	= idmap_pipe_destroy_msg,
-};
-
-static struct key_type key_type_id_resolver_legacy = {
-	.name		= "id_legacy",
-	.preparse	= user_preparse,
-	.free_preparse	= user_free_preparse,
-	.instantiate	= generic_key_instantiate,
-	.revoke		= user_revoke,
-	.destroy	= user_destroy,
-	.describe	= user_describe,
-	.read		= user_read,
-	.request_key	= nfs_idmap_legacy_upcall,
 };
 
 static void nfs_idmap_pipe_destroy(struct dentry *dir,
@@ -479,6 +440,14 @@ err:
 	return error;
 }
 
+void nfs_idmap_drop_cached_request(void)
+{
+	if (IS_MODULE(CONFIG_NFS_V4) && IS_ENABLED(CONFIG_MODULE_UNLOAD)) {
+		key_drop_cached_request(&key_type_id_resolver);
+		key_drop_cached_request(&key_type_id_resolver_legacy);
+	}
+}
+
 void
 nfs_idmap_delete(struct nfs_client *clp)
 {
@@ -493,6 +462,7 @@ nfs_idmap_delete(struct nfs_client *clp)
 	rpc_destroy_pipe_data(idmap->idmap_pipe);
 	put_user_ns(idmap->user_ns);
 	kfree(idmap);
+	nfs_idmap_drop_cached_request();
 }
 
 static int nfs_idmap_prepare_message(char *desc, struct idmap *idmap,
@@ -564,18 +534,14 @@ static void nfs_idmap_abort_pipe_upcall(struct idmap *idmap,
 		nfs_idmap_complete_pipe_upcall(data, ret);
 }
 
-static int nfs_idmap_legacy_upcall(struct key *authkey, void *aux)
+static int nfs_idmap_legacy_upcall(struct key *authkey, struct idmap *idmap)
 {
 	struct idmap_legacy_upcalldata *data;
 	struct request_key_auth *rka = get_request_key_auth(authkey);
 	struct rpc_pipe_msg *msg;
 	struct idmap_msg *im;
-	struct idmap *idmap = aux;
 	struct key *key = rka->target_key;
-	int ret = -ENOKEY;
-
-	if (!aux)
-		goto out1;
+	int ret;
 
 	/* msg and im are freed in idmap_pipe_destroy_msg */
 	ret = -ENOMEM;
@@ -602,6 +568,7 @@ static int nfs_idmap_legacy_upcall(struct key *authkey, void *aux)
 
 	return ret;
 out2:
+	key_put(data->authkey);
 	kfree(data);
 out1:
 	complete_request_key(authkey, ret);
