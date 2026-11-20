@@ -1281,6 +1281,15 @@ config NET_NS
 	  Allow user space to create what appear to be multiple instances
 	  of the network stack.
 
+config RUNFD
+	bool "Container run descriptors"
+	depends on USER_NS && PID_NS && UTS_NS && IPC_NS && NET_NS && CGROUPS
+	depends on !ARCH_BROKEN_SYS_CLONE3
+	help
+	  Enable runfd() so a container manager can configure namespaces
+	  without joining them, then start init with clone3(). The same
+	  descriptor can monitor init's exit.
+
 endif # NAMESPACES
 
 config CHECKPOINT_RESTORE
