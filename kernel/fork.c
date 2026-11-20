@@ -65,6 +65,7 @@
 #include <linux/rcupdate.h>
 #include <linux/ptrace.h>
 #include <linux/mount.h>
+#include <linux/mnt_namespace.h>
 #include <linux/audit.h>
 #include <linux/memcontrol.h>
 #include <linux/ftrace.h>
@@ -1642,7 +1643,7 @@ enum copy_fs_flags_t {
 };
 
 static int copy_fs(u64 clone_flags, struct task_struct *tsk,
-		   enum copy_fs_flags_t flags)
+		   enum copy_fs_flags_t flags, struct nsproxy *nsproxy)
 {
 	struct fs_struct *fs;
 
@@ -1660,6 +1661,15 @@ static int copy_fs(u64 clone_flags, struct task_struct *tsk,
 		fs = userspace_init_fs;
 	} else if (flags & COPY_FS_IDLE) {
 		fs = &init_fs;
+	} else if (nsproxy) {
+		struct path root __free(path_put) = {};
+		int err = mnt_ns_get_root(nsproxy->mnt_ns, &root);
+
+		if (err)
+			return err;
+		tsk->fs = alloc_fs_struct(&root, current_umask());
+		tsk->real_fs = tsk->fs;
+		return tsk->fs ? 0 : -ENOMEM;
 	} else {
 		fs = current->fs;
 		VFS_WARN_ON_ONCE(current->fs != current->real_fs);
@@ -1678,9 +1688,7 @@ static int copy_fs(u64 clone_flags, struct task_struct *tsk,
 		return 0;
 	}
 	tsk->real_fs = tsk->fs = copy_fs_struct(fs);
-	if (!tsk->fs)
-		return -ENOMEM;
-	return 0;
+	return tsk->fs ? 0 : -ENOMEM;
 }
 
 static int copy_files(u64 clone_flags, struct task_struct *tsk,
@@ -2049,6 +2057,7 @@ __latent_entropy struct task_struct *copy_process(
 {
 	int pidfd = -1, retval;
 	struct task_struct *p;
+	struct pid_namespace *pid_ns;
 	struct multiprocess_signals delayed;
 	struct file *pidfile = NULL;
 	const u64 clone_flags = args->flags;
@@ -2204,7 +2213,7 @@ __latent_entropy struct task_struct *copy_process(
 	retval = copy_exec_state(clone_flags, p);
 	if (retval)
 		goto bad_fork_free;
-	retval = copy_creds(p, clone_flags);
+	retval = copy_creds(p, clone_flags, args->user_ns);
 	if (retval < 0)
 		goto bad_fork_free;
 
@@ -2335,7 +2344,7 @@ __latent_entropy struct task_struct *copy_process(
 		goto bad_fork_cleanup_semundo;
 	retval = copy_fs(clone_flags, p,
 			 (args->umh ? COPY_FS_UMH : 0) |
-			 (args->idle ? COPY_FS_IDLE : 0));
+			 (args->idle ? COPY_FS_IDLE : 0), args->nsproxy);
 	if (retval)
 		goto bad_fork_cleanup_semundo;
 	retval = copy_sighand(clone_flags, p);
@@ -2350,7 +2359,7 @@ __latent_entropy struct task_struct *copy_process(
 	retval = user_events_fork(p, clone_flags);
 	if (retval)
 		goto bad_fork_cleanup_mm;
-	retval = copy_namespaces(clone_flags, p);
+	retval = copy_namespaces(clone_flags, p, args->nsproxy);
 	if (retval)
 		goto bad_fork_cleanup_user_events;
 	retval = copy_io(clone_flags, p);
@@ -2522,12 +2531,22 @@ __latent_entropy struct task_struct *copy_process(
 	rseq_fork(p, clone_flags);
 
 	/*
-	 * If zap_pid_ns_processes() was called after alloc_pid(), the new
-	 * child missed SIGKILL.  If current is not in the same namespace,
-	 * we can't rely on fatal_signal_pending() below.
+	 * The teardown scan holds tasklist_lock for read. If it already
+	 * ran after alloc_pid(), it missed the child. In a same-namespace
+	 * fork, SIGKILL to current covers teardown of any ancestor. When
+	 * crossing into another namespace, current may not be visible to
+	 * the scan, so also check the child's ancestors before publishing it.
 	 */
-	if (unlikely(!(READ_ONCE(ns_of_pid(pid)->pid_allocated) & PIDNS_ADDING))) {
+	pid_ns = ns_of_pid(pid);
+	if (unlikely(!(READ_ONCE(pid_ns->pid_allocated) & PIDNS_ADDING) ||
+		     (pid_ns->parent && pid_ns != task_active_pid_ns(current) &&
+		      !pidns_is_adding(pid_ns->parent)))) {
 		retval = -ENOMEM;
+		goto bad_fork_core_free;
+	}
+
+	if (unlikely(args->run_bootstrapping && !is_child_reaper(pid))) {
+		retval = -EBUSY;
 		goto bad_fork_core_free;
 	}
 
@@ -2567,10 +2586,8 @@ __latent_entropy struct task_struct *copy_process(
 			init_task_pid(p, PIDTYPE_SID, task_session(current));
 
 			if (is_child_reaper(pid)) {
-				struct pid_namespace *ns = ns_of_pid(pid);
-
-				ASSERT_EXCLUSIVE_WRITER(ns->child_reaper);
-				WRITE_ONCE(ns->child_reaper, p);
+				ASSERT_EXCLUSIVE_WRITER(pid_ns->child_reaper);
+				WRITE_ONCE(pid_ns->child_reaper, p);
 				p->signal->flags |= SIGNAL_UNKILLABLE;
 			}
 			p->signal->shared_pending.signal = delayed.signal;
@@ -2609,7 +2626,7 @@ __latent_entropy struct task_struct *copy_process(
 	write_unlock_irq(&tasklist_lock);
 
 	if (likely(p->pid) && thread_group_leader(p))
-		runfd_copy(pid, NULL);
+		runfd_copy(pid, args->run_file);
 
 	if (pidfile)
 		fd_install(pidfd, pidfile);
@@ -2818,6 +2835,13 @@ pid_t kernel_clone(struct kernel_clone_args *args)
 	if (!valid_signal(args->exit_signal))
 		return -EINVAL;
 
+	if (unlikely(clone_flags & CLONE_INTO_RUNFD)) {
+		int err = runfd_prepare_fork(args);
+
+		if (err)
+			return err;
+	}
+
 	/*
 	 * Determine whether and which event to report to ptracer.  When
 	 * called from kernel_thread or CLONE_UNTRACED is explicitly
@@ -2838,6 +2862,13 @@ pid_t kernel_clone(struct kernel_clone_args *args)
 
 	p = copy_process(NULL, trace, NUMA_NO_NODE, args);
 	add_latent_entropy();
+
+	if (unlikely(clone_flags & CLONE_INTO_RUNFD)) {
+		int err = runfd_finish_fork(args, p);
+
+		if (err)
+			return err;
+	}
 
 	if (IS_ERR(p))
 		return PTR_ERR(p);
@@ -2996,7 +3027,9 @@ static noinline int copy_clone_args_from_user(struct kernel_clone_args *kargs,
 		     CLONE_ARGS_SIZE_VER1);
 	BUILD_BUG_ON(offsetofend(struct clone_args, cgroup) !=
 		     CLONE_ARGS_SIZE_VER2);
-	BUILD_BUG_ON(sizeof(struct clone_args) != CLONE_ARGS_SIZE_VER2);
+	BUILD_BUG_ON(offsetofend(struct clone_args, runfd) !=
+		     CLONE_ARGS_SIZE_VER3);
+	BUILD_BUG_ON(sizeof(struct clone_args) != CLONE_ARGS_SIZE_VER3);
 
 	if (unlikely(usize > PAGE_SIZE))
 		return -E2BIG;
@@ -3026,6 +3059,10 @@ static noinline int copy_clone_args_from_user(struct kernel_clone_args *kargs,
 	    (args.cgroup > INT_MAX || usize < CLONE_ARGS_SIZE_VER2))
 		return -EINVAL;
 
+	if ((args.flags & CLONE_INTO_RUNFD) &&
+	    (args.runfd > INT_MAX || usize < CLONE_ARGS_SIZE_VER3))
+		return -EINVAL;
+
 	*kargs = (struct kernel_clone_args){
 		.flags		= args.flags,
 		.pidfd		= u64_to_user_ptr(args.pidfd),
@@ -3037,6 +3074,7 @@ static noinline int copy_clone_args_from_user(struct kernel_clone_args *kargs,
 		.tls		= args.tls,
 		.set_tid_size	= args.set_tid_size,
 		.cgroup		= args.cgroup,
+		.run_fd		= args.runfd,
 	};
 
 	if (args.set_tid &&
@@ -3077,13 +3115,19 @@ static inline bool clone3_stack_valid(struct kernel_clone_args *kargs)
 	return true;
 }
 
+#define CLONE_INTO_RUNFD_FLAGS \
+	(CLONE_INTO_RUNFD | CLONE_VFORK | CLONE_PIDFD | \
+	 CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP | CLONE_AUTOREAP | \
+	 CLONE_NNP | CLONE_PIDFD_AUTOKILL)
+
 static bool clone3_args_valid(struct kernel_clone_args *kargs)
 {
 	/* Verify that no unknown flags are passed along. */
 	if (kargs->flags &
 	    ~(CLONE_LEGACY_FLAGS | CLONE_CLEAR_SIGHAND |
 	      CLONE_INTO_CGROUP | CLONE_AUTOREAP | CLONE_NNP |
-	      CLONE_PIDFD_AUTOKILL | CLONE_EMPTY_MNTNS))
+	      CLONE_PIDFD_AUTOKILL | CLONE_EMPTY_MNTNS |
+	      CLONE_INTO_RUNFD))
 		return false;
 
 	/*
@@ -3099,6 +3143,10 @@ static bool clone3_args_valid(struct kernel_clone_args *kargs)
 
 	if ((kargs->flags & (CLONE_THREAD | CLONE_PARENT)) &&
 	    kargs->exit_signal)
+		return false;
+
+	if ((kargs->flags & CLONE_INTO_RUNFD) &&
+	    (kargs->flags & ~CLONE_INTO_RUNFD_FLAGS))
 		return false;
 
 	if (!clone3_stack_valid(kargs))
