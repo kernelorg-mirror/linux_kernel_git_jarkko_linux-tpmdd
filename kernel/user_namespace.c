@@ -23,13 +23,15 @@
 #include <linux/bsearch.h>
 #include <linux/sort.h>
 #include <linux/nstree.h>
+#include <uapi/linux/nsfs.h>
 
 static struct kmem_cache *user_ns_cachep __ro_after_init;
 static DEFINE_MUTEX(userns_state_mutex);
 
 static bool new_idmap_permitted(const struct file *file,
 				struct user_namespace *ns, int cap_setid,
-				struct uid_gid_map *map);
+				unsigned long ns_flags,
+				const struct uid_gid_map *map);
 static void free_user_ns(struct work_struct *work);
 
 static struct ucounts *inc_user_namespaces(struct user_namespace *ns, kuid_t uid)
@@ -149,7 +151,7 @@ int create_user_ns(struct cred *new)
 	set_userns_rlimit_max(ns, UCOUNT_RLIMIT_MEMLOCK, rlimit(RLIMIT_MEMLOCK));
 	ns->ucounts = ucounts;
 
-	/* Inherit USERNS_SETGROUPS_ALLOWED from our parent */
+	/* Inherit the setgroups policy from our parent. */
 	mutex_lock(&userns_state_mutex);
 	ns->flags = parent_ns->flags;
 	mutex_unlock(&userns_state_mutex);
@@ -900,39 +902,33 @@ static bool idmap_maps_root(const struct uid_gid_map *new_map)
 
 /**
  * verify_root_map() - check the uid 0 mapping
- * @file: idmapping file
+ * @file: idmapping file, or NULL to check the caller's credentials
  * @map_ns: user namespace of the target process
  * @new_map: requested idmap
  *
- * If a process requests mapping parent uid 0 into the new ns, verify that the
- * process writing the map had the CAP_SETFCAP capability as the target process
- * will be able to write fscaps that are valid in ancestor user namespaces.
+ * Mapping parent UID 0 allows file capabilities that are valid in ancestor
+ * user namespaces. Require CAP_SETFCAP in the parent user namespace.
  *
  * Return: true if the mapping is allowed, false if not.
  */
 static bool verify_root_map(const struct file *file,
 			    struct user_namespace *map_ns,
-			    struct uid_gid_map *new_map)
+			    const struct uid_gid_map *new_map)
 {
-	const struct user_namespace *file_ns = file->f_cred->user_ns;
+	const struct user_namespace *cred_ns = file ? file->f_cred->user_ns :
+						     current_user_ns();
 
 	if (!idmap_maps_root(new_map))
 		return true;
 
-	if (map_ns == file_ns) {
-		/* The process unshared its ns and is writing to its own
-		 * /proc/self/uid_map.  User already has full capabilites in
-		 * the new namespace.  Verify that the parent had CAP_SETFCAP
-		 * when it unshared.
-		 * */
-		if (!file_ns->parent_could_setfcap)
+	if (map_ns == cred_ns) {
+		/* Check the credentials that created the user namespace. */
+		if (!map_ns->parent_could_setfcap)
 			return false;
 	} else {
-		/* Process p1 is writing to uid_map of p2, who is in a child
-		 * user namespace to p1's.  Verify that the opener of the map
-		 * file has CAP_SETFCAP against the parent of the new map
-		 * namespace */
-		if (!file_ns_capable(file, map_ns->parent, CAP_SETFCAP))
+		/* Check the opener, or the caller when there is no file. */
+		if (file ? !file_ns_capable(file, map_ns->parent, CAP_SETFCAP) :
+			   !ns_capable(map_ns->parent, CAP_SETFCAP))
 			return false;
 	}
 
@@ -1027,7 +1023,7 @@ static bool unpriv_idmap_permitted(const struct user_namespace *ns,
 	if (cap_setid == CAP_SETUID)
 		return uid_eq(make_kuid(ns->parent, id), cred->euid);
 	if (cap_setid == CAP_SETGID)
-		return !(ns_flags & USERNS_SETGROUPS_ALLOWED) &&
+		return !(ns_flags & USERNS_STATE_SETGROUPS_ALLOWED) &&
 		       gid_eq(make_kgid(ns->parent, id), cred->egid);
 	return false;
 }
@@ -1135,7 +1131,7 @@ static ssize_t map_write(struct file *file, const char __user *buf,
 		goto out;
 
 	ret = -EPERM;
-	if (!new_idmap_permitted(file, map_ns, cap_setid, &new_map))
+	if (!new_idmap_permitted(file, map_ns, cap_setid, map_ns->flags, &new_map))
 		goto out;
 
 	ret = resolve_new_idmap(&new_map, parent_map);
@@ -1149,6 +1145,182 @@ out:
 	free_new_idmap(&new_map);
 	mutex_unlock(&userns_state_mutex);
 	kfree(kbuf);
+	return ret;
+}
+
+static int prepare_ioctl_idmap(const struct file *file, struct user_namespace *ns,
+			       int cap_setid, unsigned long ns_flags,
+			       struct uid_gid_map *new_map,
+			       struct uid_gid_map *parent_map)
+{
+	if (!new_idmap_permitted(NULL, ns, cap_setid, ns_flags, new_map) ||
+	    (file->f_cred != current_cred() &&
+	     !new_idmap_permitted(file, ns, cap_setid, ns_flags, new_map)))
+		return -EPERM;
+
+	return resolve_new_idmap(new_map, parent_map);
+}
+
+static int parse_user_idmap_extents(__u64 uptr, __u32 nr_extents,
+				    struct uid_gid_map *new_map)
+{
+	const struct userns_idmap_extent __user *uext = u64_to_user_ptr(uptr);
+	unsigned int i;
+	int ret;
+
+	if (!nr_extents || nr_extents > UID_GID_MAP_MAX_EXTENTS || !uptr)
+		return -EINVAL;
+
+	for (i = 0; i < nr_extents; i++) {
+		struct userns_idmap_extent kext;
+		struct uid_gid_extent extent;
+
+		if (copy_from_user(&kext, &uext[i], sizeof(kext)))
+			return -EFAULT;
+		if (kext.reserved)
+			return -EINVAL;
+
+		extent.first = kext.first;
+		extent.lower_first = kext.lower_first;
+		extent.count = kext.count;
+
+		ret = validate_and_insert_extent(new_map, &extent);
+		if (ret < 0)
+			return ret;
+	}
+	return 0;
+}
+
+/**
+ * userns_set_idmap() - set the ID mappings of a user namespace
+ * @ns: user namespace to configure
+ * @file: namespace descriptor used for the ioctl
+ * @map: userspace pointer to the NS_SET_IDMAP request
+ * @size: size of the request in bytes
+ *
+ * Validate all requested uid, gid and projid mappings before installing any
+ * of them. On failure, neither the mappings nor the setgroups policy change.
+ * A gid mapping also sets the setgroups policy. Both the caller and the
+ * opener must have CAP_SYS_ADMIN in @ns and be authorized to map the
+ * requested parent IDs.
+ *
+ * Return: 0 on success, negative error code on failure.
+ */
+long userns_set_idmap(struct user_namespace *ns, const struct file *file,
+		      const struct userns_idmap __user *map, size_t size)
+{
+	struct uid_gid_map new_uid = {}, new_gid = {}, new_projid = {};
+	struct userns_idmap req = {};
+	struct user_namespace *file_ns = file->f_cred->user_ns;
+	unsigned long new_flags;
+	unsigned int flags;
+	int ret;
+
+	BUILD_BUG_ON(sizeof(struct userns_idmap) != USERNS_IDMAP_SIZE_VER0);
+
+	ret = copy_struct_from_user(&req, sizeof(req), map, size);
+	if (ret)
+		return ret;
+	flags = req.flags;
+	if (flags & ~USERNS_SETGROUPS_ALLOWED)
+		return -EINVAL;
+	if (!req.nr_uid_extents != !req.uid_extents ||
+	    !req.nr_gid_extents != !req.gid_extents ||
+	    !req.nr_projid_extents != !req.projid_extents)
+		return -EINVAL;
+	if (!req.nr_uid_extents && !req.nr_gid_extents &&
+	    !req.nr_projid_extents)
+		return -EINVAL;
+	if ((flags & USERNS_SETGROUPS_ALLOWED) && !req.nr_gid_extents)
+		return -EINVAL;
+
+	if (!ns->parent)
+		return -EPERM;
+	if (current_user_ns() != ns && current_user_ns() != ns->parent)
+		return -EPERM;
+	if (file_ns != ns && file_ns != ns->parent)
+		return -EPERM;
+
+	if (!ns_capable(ns, CAP_SYS_ADMIN) ||
+	    !file_ns_capable(file, ns, CAP_SYS_ADMIN))
+		return -EPERM;
+
+	if (req.nr_uid_extents) {
+		ret = parse_user_idmap_extents(req.uid_extents,
+					       req.nr_uid_extents, &new_uid);
+		if (ret < 0)
+			goto out_free;
+	}
+	if (req.nr_gid_extents) {
+		ret = parse_user_idmap_extents(req.gid_extents,
+					       req.nr_gid_extents, &new_gid);
+		if (ret < 0)
+			goto out_free;
+	}
+	if (req.nr_projid_extents) {
+		ret = parse_user_idmap_extents(req.projid_extents,
+					       req.nr_projid_extents,
+					       &new_projid);
+		if (ret < 0)
+			goto out_free;
+	}
+
+	mutex_lock(&userns_state_mutex);
+	new_flags = ns->flags;
+	ret = -EPERM;
+
+	if (req.nr_uid_extents && ns->uid_map.nr_extents != 0)
+		goto out_unlock;
+	if (req.nr_gid_extents && ns->gid_map.nr_extents != 0)
+		goto out_unlock;
+	if (req.nr_projid_extents && ns->projid_map.nr_extents != 0)
+		goto out_unlock;
+
+	if (req.nr_gid_extents) {
+		if ((flags & USERNS_SETGROUPS_ALLOWED) &&
+		    !(new_flags & USERNS_STATE_SETGROUPS_ALLOWED))
+			goto out_unlock;
+		if (!(flags & USERNS_SETGROUPS_ALLOWED))
+			new_flags &= ~USERNS_STATE_SETGROUPS_ALLOWED;
+	}
+
+	if (req.nr_uid_extents) {
+		ret = prepare_ioctl_idmap(file, ns, CAP_SETUID, new_flags,
+					  &new_uid, &ns->parent->uid_map);
+		if (ret < 0)
+			goto out_unlock;
+	}
+	if (req.nr_gid_extents) {
+		ret = prepare_ioctl_idmap(file, ns, CAP_SETGID, new_flags,
+					  &new_gid, &ns->parent->gid_map);
+		if (ret < 0)
+			goto out_unlock;
+	}
+	if (req.nr_projid_extents) {
+		ret = prepare_ioctl_idmap(file, ns, -1, new_flags,
+					  &new_projid, &ns->parent->projid_map);
+		if (ret < 0)
+			goto out_unlock;
+	}
+
+	if (new_flags != ns->flags)
+		WRITE_ONCE(ns->flags, new_flags);
+	if (req.nr_uid_extents)
+		commit_new_idmap(&ns->uid_map, &new_uid);
+	if (req.nr_gid_extents)
+		commit_new_idmap(&ns->gid_map, &new_gid);
+	if (req.nr_projid_extents)
+		commit_new_idmap(&ns->projid_map, &new_projid);
+
+	mutex_unlock(&userns_state_mutex);
+	return 0;
+
+out_unlock:
+	mutex_unlock(&userns_state_mutex);
+out_free:
+	free_new_idmap(&new_uid);
+	free_new_idmap(&new_gid);
+	free_new_idmap(&new_projid);
 	return ret;
 }
 
@@ -1206,9 +1378,10 @@ ssize_t proc_projid_map_write(struct file *file, const char __user *buf,
 
 static bool new_idmap_permitted(const struct file *file,
 				struct user_namespace *ns, int cap_setid,
-				struct uid_gid_map *new_map)
+				unsigned long ns_flags,
+				const struct uid_gid_map *new_map)
 {
-	const struct cred *cred = file->f_cred;
+	const struct cred *cred = file ? file->f_cred : current_cred();
 
 	if (cap_setid == CAP_SETUID && !verify_root_map(file, ns, new_map))
 		return false;
@@ -1216,7 +1389,7 @@ static bool new_idmap_permitted(const struct file *file,
 	/* Don't allow mappings that would allow anything that wouldn't
 	 * be allowed without the establishment of unprivileged mappings.
 	 */
-	if (unpriv_idmap_permitted(ns, cred, cap_setid, ns->flags, new_map))
+	if (unpriv_idmap_permitted(ns, cred, cap_setid, ns_flags, new_map))
 		return true;
 
 	/* Allow anyone to set a mapping that doesn't require privilege */
@@ -1225,13 +1398,10 @@ static bool new_idmap_permitted(const struct file *file,
 
 	/* Allow the specified ids if we have the appropriate capability
 	 * (CAP_SETUID or CAP_SETGID) over the parent user namespace.
-	 * And the opener of the id file also has the appropriate capability.
+	 * If there is a file, also check the opener's capability.
 	 */
-	if (ns_capable(ns->parent, cap_setid) &&
-	    file_ns_capable(file, ns->parent, cap_setid))
-		return true;
-
-	return false;
+	return ns_capable(ns->parent, cap_setid) &&
+	       (!file || file_ns_capable(file, ns->parent, cap_setid));
 }
 
 int proc_setgroups_show(struct seq_file *seq, void *v)
@@ -1240,7 +1410,7 @@ int proc_setgroups_show(struct seq_file *seq, void *v)
 	unsigned long userns_flags = READ_ONCE(ns->flags);
 
 	seq_printf(seq, "%s\n",
-		   (userns_flags & USERNS_SETGROUPS_ALLOWED) ?
+		   (userns_flags & USERNS_STATE_SETGROUPS_ALLOWED) ?
 		   "allow" : "deny");
 	return 0;
 }
@@ -1290,7 +1460,7 @@ ssize_t proc_setgroups_write(struct file *file, const char __user *buf,
 		/* Enabling setgroups after setgroups has been disabled
 		 * is not allowed.
 		 */
-		if (!(ns->flags & USERNS_SETGROUPS_ALLOWED))
+		if (!(ns->flags & USERNS_STATE_SETGROUPS_ALLOWED))
 			goto out_unlock;
 	} else {
 		/* Permanently disabling setgroups after setgroups has
@@ -1298,7 +1468,7 @@ ssize_t proc_setgroups_write(struct file *file, const char __user *buf,
 		 */
 		if (ns->gid_map.nr_extents != 0)
 			goto out_unlock;
-		ns->flags &= ~USERNS_SETGROUPS_ALLOWED;
+		ns->flags &= ~USERNS_STATE_SETGROUPS_ALLOWED;
 	}
 	mutex_unlock(&userns_state_mutex);
 
@@ -1322,7 +1492,7 @@ bool userns_may_setgroups(const struct user_namespace *ns)
 	 */
 	allowed = ns->gid_map.nr_extents != 0;
 	/* Is setgroups allowed? */
-	allowed = allowed && (ns->flags & USERNS_SETGROUPS_ALLOWED);
+	allowed = allowed && (ns->flags & USERNS_STATE_SETGROUPS_ALLOWED);
 	mutex_unlock(&userns_state_mutex);
 
 	return allowed;
