@@ -8,6 +8,7 @@
 #include <linux/refcount.h>
 #include <linux/spinlock.h>
 #include <linux/wait.h>
+#include <linux/compat.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/anon_inodes.h>
@@ -56,7 +57,8 @@
  *			PID namespace lookups and run-wide signals are rejected.
  * @RUNFD_DEAD:	Terminal phase entered after PID 1 exits and the PID
  *			namespace has killed and reaped all member processes.
- *			``poll()`` reports ``POLLHUP``.
+ *			``poll()`` reports ``POLLHUP`` and
+ *			``RUNFD_GET_EXIT_STATUS`` reports PID 1's exit status.
  */
 enum runfd_state {
 	RUNFD_NEW	= 0,
@@ -265,6 +267,23 @@ static long runfd_share_nsfd(struct run *c, unsigned long arg)
 	return 0;
 }
 
+static long runfd_get_exit_status(struct run *run, u32 __user *statusp)
+{
+	u32 status;
+
+	if (!pidns_is_ancestor(run->ns->pid_ns_for_children,
+			       task_active_pid_ns(current)))
+		return -EXDEV;
+
+	scoped_guard(spinlock, &run->lock) {
+		if (run->state != RUNFD_DEAD)
+			return -EAGAIN;
+		status = run->exit_code;
+	}
+
+	return put_user(status, statusp);
+}
+
 static long runfd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct run *run = file->private_data;
@@ -274,10 +293,22 @@ static long runfd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return runfd_get_nsfd(run, arg);
 	case RUNFD_SHARE_NSFD:
 		return runfd_share_nsfd(run, arg);
+	case RUNFD_GET_EXIT_STATUS:
+		return runfd_get_exit_status(run, (u32 __user *)arg);
 	default:
 		return -ENOIOCTLCMD;
 	}
 }
+
+#ifdef CONFIG_COMPAT
+static long runfd_compat_ioctl(struct file *file, unsigned int cmd,
+			       unsigned long arg)
+{
+	if (cmd == RUNFD_GET_EXIT_STATUS)
+		return compat_ptr_ioctl(file, cmd, arg);
+	return runfd_ioctl(file, cmd, arg);
+}
+#endif
 
 static int runfd_release(struct inode *inode, struct file *file)
 {
@@ -302,7 +333,9 @@ static int runfd_release(struct inode *inode, struct file *file)
 static const struct file_operations runfd_fops = {
 	.poll		= runfd_poll,
 	.unlocked_ioctl	= runfd_ioctl,
-	.compat_ioctl	= runfd_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl	= runfd_compat_ioctl,
+#endif
 	.release	= runfd_release,
 };
 
