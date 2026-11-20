@@ -80,6 +80,7 @@ context.  This is represented by the fs_context structure::
 		unsigned int		sb_flags_mask;
 		unsigned int		s_iflags;
 		enum fs_context_purpose	purpose:8;
+		bool			run_bound:1;
 		...
 	};
 
@@ -123,7 +124,8 @@ The fs_context fields are as follows:
      There are a subset of the namespaces in use by the invoking process.  They
      retain references on each namespace.  The subscribed namespaces may be
      replaced by the filesystem to reflect other sources, such as the parent
-     mount superblock on an automount.
+     mount superblock on an automount, or to the target run's
+     namespaces when bound via FSCONFIG_SET_RUNFD.
 
    * ::
 
@@ -186,6 +188,15 @@ The fs_context fields are as follows:
 	FS_CONTEXT_FOR_RECONFIGURE	Change an existing mount
 	==========================	======================================
 
+   * ::
+
+       bool run_bound:1
+
+     Set when the filesystem context has been bound to a target run via
+     FSCONFIG_SET_RUNFD.  Filesystems may inspect this flag (for example in
+     ->init_fs_context() or ->parse_param()) to distinguish run-delegated
+     mounts from host mounts.
+
 The mount context is created by calling vfs_new_fs_context() or
 vfs_dup_fs_context() and is destroyed with put_fs_context().  Note that the
 structure is not refcounted.
@@ -214,6 +225,7 @@ The filesystem context points to a table of operations::
 		int (*parse_param)(struct fs_context *fc,
 				   struct fs_parameter *param);
 		int (*parse_monolithic)(struct fs_context *fc, void *data);
+		int (*set_ns)(struct fs_context *fc, struct nsproxy *ns);
 		int (*get_tree)(struct fs_context *fc);
 		int (*reconfigure)(struct fs_context *fc);
 	};
@@ -271,6 +283,34 @@ manage the filesystem context.  They are as follows:
      If the filesystem (e.g. NFS) needs to examine the data first and then
      finds it's the standard key-val list then it may pass it off to
      generic_parse_monolithic().
+
+   * ::
+
+	int (*set_ns)(struct fs_context *fc, struct nsproxy *ns);
+
+     ``FSCONFIG_SET_RUNFD`` is available to filesystems with
+     ``FS_RUNFD_MOUNT`` or ``FS_USERNS_DELEGATABLE``. It keeps the credentials
+     saved by ``fsopen()`` and prepares the context in this order:
+
+     1. Set ``fc->user_ns`` to the user namespace that owns the run's mount
+        namespace and ``fc->net_ns`` to the run's network namespace.
+     2. Set ``fc->run_bound`` and run ``->init_fs_context()`` again.
+     3. If provided, call ``->set_ns()`` with the run's namespaces in ``ns``.
+
+     **With the callback:** A filesystem can rebind private state for
+     namespaces that ``->init_fs_context()`` takes from ``current``, such as
+     PID or IPC namespaces. The callback may also change ``fc->user_ns``, for
+     example to the owner of a shared namespace. The VFS checks that the
+     caller holds ``CAP_SYS_ADMIN`` in the resulting ``fc->user_ns`` and
+     returns ``-EPERM`` otherwise.
+
+     **Without the callback:** After ``->init_fs_context()``, ``fc->user_ns``
+     must still be the owner of the run's mount namespace. Otherwise, the VFS
+     returns ``-EOPNOTSUPP``.
+
+     The callback returns 0 on success or a negative error code on failure.
+     If reinitialization or namespace selection fails, the context transitions
+     to ``FS_CONTEXT_FAILED``.
 
    * ::
 
