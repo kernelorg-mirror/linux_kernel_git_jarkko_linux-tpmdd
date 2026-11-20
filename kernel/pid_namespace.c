@@ -24,6 +24,7 @@
 #include <linux/sched/signal.h>
 #include <linux/idr.h>
 #include <linux/nstree.h>
+#include <linux/runfd.h>
 #include <uapi/linux/wait.h>
 #include "pid_sysctl.h"
 
@@ -197,6 +198,7 @@ void zap_pid_ns_processes(struct pid_namespace *pid_ns)
 	int init_pids = thread_group_leader(me) ? 1 : 2;
 	struct pid *pid;
 
+	runfd_exiting(pid_ns);
 	/* Don't allow any more processes into the pid namespace */
 	disable_pid_allocation(pid_ns);
 
@@ -280,6 +282,7 @@ void zap_pid_ns_processes(struct pid_namespace *pid_ns)
 		current->signal->group_exit_code = pid_ns->reboot;
 
 	acct_exit_ns(pid_ns);
+	runfd_exit(pid_ns, me);
 	return;
 }
 
