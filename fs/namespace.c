@@ -2389,9 +2389,13 @@ struct mount *copy_tree(struct mount *src_root, struct dentry *dentry,
 
 		for (src_mnt = src_root_child; src_mnt;
 		    src_mnt = next_mnt(src_mnt, src_root_child)) {
+			bool src_locked = (src_mnt->mnt.mnt_flags & MNT_LOCKED) ||
+					  ((flag & CL_LOCK_SOURCE) &&
+					   list_empty(&src_mnt->mnt_expire));
+
 			if (!(flag & CL_COPY_UNBINDABLE) &&
 			    IS_MNT_UNBINDABLE(src_mnt)) {
-				if (src_mnt->mnt.mnt_flags & MNT_LOCKED) {
+				if (src_locked) {
 					/* Both unbindable and locked. */
 					dst_mnt = ERR_PTR(-EPERM);
 					goto out;
@@ -2402,7 +2406,7 @@ struct mount *copy_tree(struct mount *src_root, struct dentry *dentry,
 			}
 			if (!(flag & CL_COPY_MNT_NS_FILE) &&
 			    is_mnt_ns_file(src_mnt->mnt.mnt_root)) {
-				if (src_mnt->mnt.mnt_flags & MNT_LOCKED) {
+				if (src_locked) {
 					/* Both a mount namespace file and locked. */
 					dst_mnt = ERR_PTR(-EPERM);
 					goto out;
@@ -2738,6 +2742,7 @@ enum mnt_tree_flags_t {
 	MNT_TREE_PROPAGATION = BIT(1),
 	MNT_TREE_MNTNS = BIT(2),
 	MNT_TREE_MNTNS_INIT = BIT(3),
+	MNT_TREE_CLONE = BIT(4),
 };
 
 /**
@@ -3856,7 +3861,8 @@ static bool mount_is_ancestor(const struct mount *p1, const struct mount *p2)
 
 /**
  * can_move_mount_beneath - check that we can mount beneath the top mount
- * @mnt_from: mount we are trying to move
+ * @moving: mount being moved, or NULL when cloning a mount tree
+ * @from_root: root dentry of the mount to attach
  * @mnt_to:   mount under which to mount
  * @mp:   mountpoint of @mnt_to
  *
@@ -3872,7 +3878,8 @@ static bool mount_is_ancestor(const struct mount *p1, const struct mount *p2)
  * Context: This function expects namespace_lock() to be held.
  * Return: On success 0, and on error a negative error code is returned.
  */
-static int can_move_mount_beneath(const struct mount *mnt_from,
+static int can_move_mount_beneath(const struct mount *moving,
+				  struct dentry *from_root,
 				  const struct mount *mnt_to,
 				  struct pinned_mountpoint *mp)
 {
@@ -3884,14 +3891,11 @@ static int can_move_mount_beneath(const struct mount *mnt_from,
 	 * CL_COPY_MNT_NS_FILE, together with what is mounted on it, so it
 	 * can't keep anything hidden.
 	 */
-	if (IS_MNT_LOCKED(mnt_to) && is_mnt_ns_file(mnt_from->mnt.mnt_root))
+	if (IS_MNT_LOCKED(mnt_to) && is_mnt_ns_file(from_root))
 		return -EINVAL;
 
-	/* Avoid creating shadow mounts during mount propagation. */
-	if (mnt_from->overmount)
-		return -EINVAL;
-
-	if (mount_is_ancestor(mnt_to, mnt_from))
+	/* Check the topology of an existing source mount. */
+	if (moving && (moving->overmount || mount_is_ancestor(mnt_to, moving)))
 		return -EINVAL;
 
 	/*
@@ -3915,8 +3919,8 @@ static int can_move_mount_beneath(const struct mount *mnt_from,
 	 * @mnt_from itself. This defeats the whole purpose of mounting
 	 * @mnt_from beneath @mnt_to.
 	 */
-	if (check_mnt(mnt_from) &&
-	    propagation_would_overmount(parent_mnt_to, mnt_from, mp->mp))
+	if (moving && check_mnt(moving) &&
+	    propagation_would_overmount(parent_mnt_to, moving, mp->mp))
 		return -EINVAL;
 
 	return 0;
@@ -3976,15 +3980,22 @@ static int do_move_mount(const struct path *old_path,
 			 struct mnt_namespace *target_mnt_ns)
 {
 	struct mount *old = real_mount(old_path->mnt);
+	struct mount *cloned = NULL;
 	struct mnt_namespace *dest_mnt_ns;
 	int err;
 	bool beneath = flags & MNT_TREE_BENEATH;
+	bool clone = flags & MNT_TREE_CLONE;
 	bool lock_source = false;
 
-	if (!path_mounted(old_path))
+	if (!clone && !path_mounted(old_path))
 		return -EINVAL;
 
 	if (d_is_dir(new_path->dentry) != d_is_dir(old_path->dentry))
+		return -EINVAL;
+
+	if (clone &&
+	    (d_is_symlink(old_path->dentry) ||
+	     mnt_ns_loop_target(old_path->dentry, target_mnt_ns)))
 		return -EINVAL;
 
 	LOCK_MOUNT_MAYBE_BENEATH(mp, new_path, beneath);
@@ -3992,8 +4003,6 @@ static int do_move_mount(const struct path *old_path,
 		return PTR_ERR(mp.parent);
 
 	if (flags & MNT_TREE_MNTNS) {
-		u64 seq;
-
 		if (mp.parent->mnt_ns != target_mnt_ns)
 			return -EINVAL;
 		/* The namespace fd selects one destination, not its peers. */
@@ -4011,20 +4020,29 @@ static int do_move_mount(const struct path *old_path,
 			if (m == target_mnt_ns->root)
 				return beneath ? -EINVAL : -EBUSY;
 		}
-		if (!anon_ns_root(old) || old->mnt_ns == mp.parent->mnt_ns)
-			return -EINVAL;
-		seq = old->mnt_ns->seq_origin;
-		if (seq && seq != target_mnt_ns->ns.ns_id &&
-		    seq != current->nsproxy->mnt_ns->ns.ns_id)
-			return -EINVAL;
-		if (seq != target_mnt_ns->ns.ns_id && !may_mount())
-			return -EPERM;
+		if (clone) {
+			if (!check_mnt(old) || old->mnt_ns == target_mnt_ns ||
+			    (old->mnt.mnt_sb->s_flags & SB_NOUSER))
+				return -EINVAL;
+		} else {
+			u64 seq;
+
+			if (!anon_ns_root(old) ||
+			    old->mnt_ns == mp.parent->mnt_ns)
+				return -EINVAL;
+			seq = old->mnt_ns->seq_origin;
+			if (seq && seq != target_mnt_ns->ns.ns_id &&
+			    seq != current->nsproxy->mnt_ns->ns.ns_id)
+				return -EINVAL;
+			if (seq != target_mnt_ns->ns.ns_id && !may_mount())
+				return -EPERM;
+		}
 
 		lock_source = !in_userns(target_mnt_ns->user_ns, old->mnt_ns->user_ns);
-		if (lock_source) {
+		if (lock_source && !clone) {
 			struct mount *p;
 
-			/* Moving a tree preserves peer groups. */
+			/* Unlike a clone, a move preserves peer groups. */
 			for (p = old; p; p = next_mnt(p, old))
 				if (IS_MNT_SHARED(p))
 					return -EINVAL;
@@ -4066,25 +4084,49 @@ static int do_move_mount(const struct path *old_path,
 
 		if (mp.parent != over->mnt_parent)
 			over = mp.parent->overmount;
-		err = can_move_mount_beneath(old, over, &mp);
+		err = can_move_mount_beneath(clone ? NULL : old,
+					     old_path->dentry, over, &mp);
 		if (err)
 			return err;
 	}
 
-	/*
-	 * Don't move a mount tree containing unbindable mounts to a destination
-	 * mount which is shared.
-	 */
+	/* A shared destination cannot receive an unbindable mount. */
 	if (IS_MNT_SHARED(mp.parent) && tree_contains_unbindable(old))
 		return -EINVAL;
+
+	if (clone) {
+		unsigned int copy_flags = CL_COPY_MNT_NS_FILE;
+
+		if (lock_source)
+			copy_flags = CL_SLAVE | CL_COPY_UNBINDABLE | CL_LOCK_SOURCE;
+		cloned = __do_loopback(old_path, true, copy_flags);
+		if (IS_ERR(cloned))
+			return PTR_ERR(cloned);
+		old = cloned;
+		if (beneath && old->overmount) {
+			err = -EINVAL;
+			goto out_cloned;
+		}
+	}
 	dest_mnt_ns = is_anon_ns(mp.parent->mnt_ns) ?
 		      current->nsproxy->mnt_ns : mp.parent->mnt_ns;
-	if (!check_for_nsfs_mounts(old, dest_mnt_ns))
-		return -ELOOP;
-	if (mount_is_ancestor(old, mp.parent))
-		return -ELOOP;
+	if (!check_for_nsfs_mounts(old, dest_mnt_ns)) {
+		err = -ELOOP;
+		goto out_cloned;
+	}
+	if (mount_is_ancestor(old, mp.parent)) {
+		err = -ELOOP;
+		goto out_cloned;
+	}
 
-	return attach_recursive_mnt(old, &mp, lock_source);
+	err = attach_recursive_mnt(old, &mp, lock_source);
+out_cloned:
+	if (err && cloned) {
+		lock_mount_hash();
+		umount_tree(cloned, UMOUNT_SYNC);
+		unlock_mount_hash();
+	}
+	return err;
 }
 
 static int do_move_mount_old(const struct path *path, const char *old_name)
@@ -5031,11 +5073,18 @@ static int lookup_move_mount_from(int from_dfd,
  * @flags: MOVE_MOUNT_* flags
  * @mflags: mount tree flags for the attach
  *
- * Attach a detached anonymous mount tree to the mount namespace referred to
- * by @to_dfd. If @to_pathname is "/", the tree becomes the initial root mount
- * on top of the nullfs root, provided that no mount currently covers it.
+ * Attach a mount tree to the mount namespace referred to by @to_dfd. If
+ * @to_pathname is "/", the tree becomes the initial root mount on top of the
+ * nullfs root, provided that no mount currently covers it.
  * Otherwise @to_pathname must be relative and is resolved beneath the live
  * root of the target mount namespace.
+ *
+ * Without MOVE_MOUNT_CLONE, the source must be a detached anonymous mount
+ * tree. If it has an origin mount namespace, the origin must be either the
+ * target or the caller's current mount namespace. With MOVE_MOUNT_CLONE,
+ * the source is recursively cloned from the caller's mount namespace. The
+ * caller must be allowed to mount there, and the target must be a different
+ * mount namespace.
  *
  * The caller must have CAP_SYS_ADMIN in the user namespace owning the target
  * mount namespace. Unless the source originated there, the caller also needs
@@ -5142,12 +5191,19 @@ SYSCALL_DEFINE5(move_mount,
 	if (flags & ~MOVE_MOUNT__MASK)
 		return -EINVAL;
 
+	if ((flags & MOVE_MOUNT_CLONE) && !(flags & MOVE_MOUNT_T_MNTNS))
+		return -EINVAL;
+	if ((flags & MOVE_MOUNT_CLONE) && !may_mount())
+		return -EPERM;
+
 	if ((flags & (MOVE_MOUNT_BENEATH | MOVE_MOUNT_SET_GROUP)) ==
 	    (MOVE_MOUNT_BENEATH | MOVE_MOUNT_SET_GROUP))
 		return -EINVAL;
 
 	if (flags & MOVE_MOUNT_SET_GROUP)	mflags |= MNT_TREE_PROPAGATION;
 	if (flags & MOVE_MOUNT_BENEATH)		mflags |= MNT_TREE_BENEATH;
+	if (flags & MOVE_MOUNT_CLONE)
+		mflags |= MNT_TREE_CLONE;
 
 	if (unlikely(flags & MOVE_MOUNT_T_MNTNS)) {
 		if (flags & (MOVE_MOUNT_T_EMPTY_PATH | MOVE_MOUNT_SET_GROUP))
