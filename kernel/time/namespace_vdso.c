@@ -106,8 +106,8 @@ static void timens_set_vvar_page(struct task_struct *task,
 	if (ns == &init_time_ns)
 		return;
 
-	/* Fast-path, taken by every task in namespace except the first. */
-	if (likely(ns->frozen_offsets))
+	/* Pairs with the release store below. */
+	if (likely(smp_load_acquire(&ns->frozen_offsets)))
 		return;
 
 	guard(mutex)(&timens_offset_lock);
@@ -115,7 +115,6 @@ static void timens_set_vvar_page(struct task_struct *task,
 	if (ns->frozen_offsets)
 		return;
 
-	ns->frozen_offsets = true;
 	vdata = page_address(ns->vvar_page);
 
 	timens_setup_vdso_alarmmask(vdata);
@@ -126,6 +125,9 @@ static void timens_set_vvar_page(struct task_struct *task,
 		for (i = 0; i < ARRAY_SIZE(vdata->aux_clock_data); i++)
 			timens_setup_vdso_clock_data(&vdata->aux_clock_data[i], ns);
 	}
+
+	/* Publish the initialized vvar page to fast-path readers. */
+	smp_store_release(&ns->frozen_offsets, true);
 }
 
 /*
