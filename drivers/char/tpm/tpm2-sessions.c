@@ -640,7 +640,7 @@ int tpm_buf_check_hmac_response(struct tpm_chip *chip, int rc)
 	int i;
 
 	if (rc)
-		goto out;
+		goto out_session;
 
 	rc = -EINVAL;
 	if (WARN_ON_ONCE(auth->session >= TPM_HEADER_SIZE))
@@ -725,7 +725,18 @@ int tpm_buf_check_hmac_response(struct tpm_chip *chip, int rc)
 #endif
 	rc = 0;
 
- out:
+out:
+	if (rc && auth->ordinal == cpu_to_be32(TPM2_CC_CREATE_PRIMARY)) {
+		if (buf->length >= TPM_HEADER_SIZE + sizeof(u32)) {
+			u32 handle = get_unaligned_be32(&buf->data[TPM_HEADER_SIZE]);
+
+			if (tpm2_handle_mso(handle) == TPM2_MSO_VOLATILE)
+				tpm2_flush_context(chip, handle);
+		}
+		tpm2_end_auth_session(chip);
+		return rc;
+	}
+out_session:
 	if ((auth->attrs & TPM2_SA_CONTINUE_SESSION) == 0) {
 		if (rc)
 			/* manually close the session if it wasn't consumed */
