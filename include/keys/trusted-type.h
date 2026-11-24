@@ -27,12 +27,26 @@
 #define MAX_PCRINFO_SIZE		64
 #define MAX_DIGEST_SIZE			64
 
+/**
+ * struct trusted_key_payload - In-kernel representation of a trusted key
+ * @rcu:	RCU head for deferred payload reclamation on key update.
+ * @key_len:	Byte length of the unsealed symmetric @key, or %0 when the
+ *		payload represents a hardware-bound asymmetric key.
+ * @blob_len:	Byte length of the trust-source-wrapped @blob.
+ * @migratable:	Non-zero if the key may be resealed with %KEYCTL_UPDATE.
+ * @old_format:	Non-zero if @blob uses the legacy non-ASN.1 TPM 2.0 format.
+ * @private:	Optional backend-owned runtime context freed sensitively with
+ *		the payload.
+ * @key:	Unsealed symmetric key material for in-kernel consumers.
+ * @blob:	Wrapped key blob exported in ASCII hex by %KEYCTL_READ.
+ */
 struct trusted_key_payload {
 	struct rcu_head rcu;
 	unsigned int key_len;
 	unsigned int blob_len;
 	unsigned char migratable;
 	unsigned char old_format;
+	void *private;
 	unsigned char key[MAX_KEY_SIZE + 1];
 	unsigned char blob[MAX_BLOB_SIZE];
 };
