@@ -27,6 +27,9 @@
 #define MAX_PCRINFO_SIZE		64
 #define MAX_DIGEST_SIZE			64
 
+struct kernel_pkey_params;
+struct kernel_pkey_query;
+
 /**
  * struct trusted_key_payload - In-kernel representation of a trusted key
  * @rcu:	RCU head for deferred payload reclamation on key update.
@@ -56,26 +59,44 @@ struct trusted_key_options {
 	void *private;
 };
 
+/**
+ * struct trusted_key_ops - Trust source backend operations
+ * @migratable:			Default migratability flag for newly sealed
+ *				symmetric keys (%1 if resealing is supported).
+ * @init:			Initialize the trust source backend.
+ * @seal:			Seal @p->key into @p->blob for ``"new"`` and
+ *				``"update"`` commands.
+ * @unseal:			Unseal a symmetric @p->blob into @p->key, or
+ *				validate and populate @p->private for an
+ *				asymmetric key blob (``p->key_len == 0``).
+ * @get_random:			Optional callback to draw @key_len random bytes
+ *				from the trust source RNG.
+ * @asym_query:			Optional callback to query asymmetric key size,
+ *				buffer bounds, and supported operations.
+ * @asym_eds_op:		Optional callback to encrypt, decrypt, or sign
+ *				with an asymmetric trusted key.
+ * @asym_verify_signature:	Optional callback to verify a signature with an
+ *				asymmetric trusted key.
+ * @exit:			Tear down the trust source backend.
+ *
+ * A backend that supports asymmetric keys provides @asym_query, @asym_eds_op,
+ * and @asym_verify_signature, and selects %CONFIG_HAVE_TRUSTED_KEYS_ASYMMETRIC.
+ */
 struct trusted_key_ops {
-	/*
-	 * flag to indicate if trusted key implementation supports migration
-	 * or not.
-	 */
 	unsigned char migratable;
-
-	/* Initialize key interface. */
 	int (*init)(void);
-
-	/* Seal a key. */
 	int (*seal)(struct trusted_key_payload *p, char *datablob);
-
-	/* Unseal a key. */
 	int (*unseal)(struct trusted_key_payload *p, char *datablob);
-
-	/* Optional: Get a randomized key. */
 	int (*get_random)(unsigned char *key, size_t key_len);
-
-	/* Exit key interface. */
+	int (*asym_query)(const struct trusted_key_payload *p,
+			  const struct kernel_pkey_params *params,
+			  struct kernel_pkey_query *info);
+	int (*asym_eds_op)(const struct trusted_key_payload *p,
+			   struct kernel_pkey_params *params,
+			   const void *in, void *out);
+	int (*asym_verify_signature)(const struct trusted_key_payload *p,
+				     struct kernel_pkey_params *params,
+				     const void *in, const void *in2);
 	void (*exit)(void);
 };
 
