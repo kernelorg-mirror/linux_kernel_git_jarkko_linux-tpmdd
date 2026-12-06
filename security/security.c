@@ -3432,6 +3432,19 @@ void security_namespace_free(struct ns_common *ns)
 }
 
 /**
+ * security_namespace_use() - Check permission to use an existing namespace
+ * @ns: the namespace being used
+ *
+ * Called by setns(2) before installing an existing namespace.
+ *
+ * Return: Returns 0 if permission is granted, otherwise < 0 error code.
+ */
+int security_namespace_use(struct ns_common *ns)
+{
+	return call_int_hook(namespace_use, ns);
+}
+
+/**
  * security_namespace_install() - Check permission to install a namespace
  * @nsset: the target nsset being configured
  * @ns: the namespace being installed
@@ -3443,6 +3456,12 @@ void security_namespace_free(struct ns_common *ns)
  */
 int security_namespace_install(const struct nsset *nsset, struct ns_common *ns)
 {
+	int ret;
+
+	ret = security_namespace_use(ns);
+	if (ret)
+		return ret;
+
 	return call_int_hook(namespace_install, nsset, ns);
 }
 
