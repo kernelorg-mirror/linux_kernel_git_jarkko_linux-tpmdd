@@ -3448,7 +3448,6 @@ int security_namespace_init(struct ns_common *ns)
 void security_namespace_free(struct ns_common *ns)
 {
 	call_void_hook(namespace_free, ns);
-
 	kfree(ns->ns_security);
 	ns->ns_security = NULL;
 }
