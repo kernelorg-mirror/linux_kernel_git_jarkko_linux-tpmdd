@@ -22,54 +22,36 @@
 #define AES_KEY_BYTES	AES_KEYSIZE_128
 #define AES_KEY_BITS	(AES_KEY_BYTES*8)
 
-/*
- * This is the structure that carries all the auth information (like
- * session handle, nonces, session key and auth) from use to use it is
- * designed to be opaque to anything outside.
- */
+/* Cached session state and the authorization for the current command. */
 struct tpm2_auth {
 	u32 handle;
-	/*
-	 * This has two meanings: before tpm_buf_fill_hmac_session()
-	 * it marks the offset in the buffer of the start of the
-	 * sessions (i.e. after all the handles).  Once the buffer has
-	 * been filled it markes the session number of our auth
-	 * session so we can find it again in the response buffer.
-	 *
-	 * The two cases are distinguished because the first offset
-	 * must always be greater than TPM_HEADER_SIZE and the second
-	 * must be less than or equal to 5.
-	 */
-	u32 session;
+	u32 response_session; /* One-based, zero before HMAC calculation. */
 	u16 hash_alg;
 	u16 digest_size;
 	u8 our_nonce[TPM2_MAX_DIGEST_SIZE];
 	u8 tpm_nonce[TPM2_MAX_DIGEST_SIZE];
 	/* sessionValue = sessionKey (empty if unsalted) || authValue */
 	u8 session_value[2 * TPM2_MAX_DIGEST_SIZE];
+	u16 session_key_len;
 	u16 session_value_len;
-	/* saved session attributes: */
 	u8 attrs;
 	bool has_rhandle;
 	__be32 ordinal;
-	bool salted;
 
-	/*
-	 * memory for three authorization handles.  We know them by
-	 * handle, but they are part of the session by name, which
-	 * we must compute and remember
-	 */
-	u8 name[AUTH_MAX_NAMES][TPM2_MAX_NAME_SIZE];
-	u16 name_size_tbl[AUTH_MAX_NAMES];
-#ifdef CONFIG_TCG_TPM2_HMAC
-	/* Reuse the salt storage for the key and IV after session setup. */
+	/* Session setup consumes the salt before the first command adds Names. */
 	union {
 		u8 salt[TPM2_MAX_DIGEST_SIZE];
-		u8 scratch[AES_KEY_BYTES + AES_BLOCK_SIZE];
+		struct {
+			u16 size;
+			u8 data[TPM2_MAX_NAME_SIZE];
+		} names[AUTH_MAX_NAMES];
 	};
-	struct aes_enckey aes_key;
-#endif
 };
+
+static unsigned int tpm2_session_offset(const struct tpm_buf *buf)
+{
+	return TPM_HEADER_SIZE + buf->handles * sizeof(u32);
+}
 
 /**
  * tpm_buf_append_name() - Append a handle and store TPM name
@@ -91,21 +73,19 @@ int tpm_buf_append_name(struct tpm_chip *chip, u32 handle,
 			const void *name, u16 name_size)
 {
 	struct tpm_buf *buf = tpm_chip_buf(chip);
-	struct tpm2_auth *auth;
-	int slot;
+	struct tpm2_auth *auth = chip->auth;
+	unsigned int slot = buf->handles;
 
-	if (!tpm2_chip_auth(chip)) {
+	if (!auth) {
 		tpm_buf_append_handle(buf, handle);
 		return 0;
 	}
 
-	slot = (tpm_buf_length(buf) - TPM_HEADER_SIZE) / 4;
 	if (slot >= AUTH_MAX_NAMES) {
 		dev_err(&chip->dev, "too many handles\n");
 		goto err;
 	}
-	auth = chip->auth;
-	if (auth->session != tpm_buf_length(buf)) {
+	if (tpm2_session_offset(buf) != tpm_buf_length(buf)) {
 		dev_err(&chip->dev, "session state malformed\n");
 		goto err;
 	}
@@ -113,10 +93,9 @@ int tpm_buf_append_name(struct tpm_chip *chip, u32 handle,
 		dev_err(&chip->dev, "name too long: %u\n", name_size);
 		goto err;
 	}
-	tpm_buf_append_u32(buf, handle);
-	auth->session += 4;
-	memcpy(auth->name[slot], name, name_size);
-	auth->name_size_tbl[slot] = name_size;
+	tpm_buf_append_handle(buf, handle);
+	memcpy(auth->names[slot].data, name, name_size);
+	auth->names[slot].size = name_size;
 	return 0;
 
 err:
@@ -125,10 +104,10 @@ err:
 }
 EXPORT_SYMBOL_GPL(tpm_buf_append_name);
 
-static void tpm_buf_append_auth(struct tpm_buf *buf, const u8 *passphrase, int passphrase_len)
+static void tpm_buf_append_auth(struct tpm_buf *buf, const u8 *passphrase,
+				unsigned int passphrase_len)
 {
-	/* offset tells us where the sessions area begins */
-	int offset = buf->handles * 4 + TPM_HEADER_SIZE;
+	unsigned int offset = tpm2_session_offset(buf);
 	u32 len = 9 + passphrase_len;
 
 	if (tpm_buf_length(buf) != offset) {
@@ -162,47 +141,41 @@ static void tpm_buf_append_auth(struct tpm_buf *buf, const u8 *passphrase, int p
  * decrypts the first response parameter.
  */
 void tpm_buf_append_hmac_session(struct tpm_chip *chip, u8 attributes,
-				 const u8 *passphrase, int passphrase_len)
+				 const u8 *passphrase, unsigned int passphrase_len)
 {
 	struct tpm_buf *buf = tpm_chip_buf(chip);
-	struct tpm2_auth *auth;
-	u16 key_len;
+	unsigned int offset = tpm2_session_offset(buf);
+	struct tpm2_auth *auth = chip->auth;
 	u32 len;
 
-	if (!tpm2_integrity_enabled(chip) && !tpm2_chip_auth(chip)) {
+	if (WARN_ON_ONCE(passphrase_len > TPM2_MAX_DIGEST_SIZE ||
+			 (passphrase_len && !passphrase))) {
+		buf->flags |= TPM_BUF_INVALID;
+		return;
+	}
+
+	if (!tpm2_integrity_enabled(chip) && !auth) {
 		tpm_buf_append_auth(buf, passphrase, passphrase_len);
 		return;
 	}
 
 	buf->flags |= TPM_BUF_HMAC;
-	auth = chip->auth;
 	if (!auth)
 		return;
 
-	/* The first write to /dev/tpm{rm0} will flush the session. */
-	attributes |= TPM2_SA_CONTINUE_SESSION;
-
-	/*
-	 * The Architecture Guide requires us to strip trailing zeros
-	 * before computing the HMAC
-	 */
-	while (passphrase && passphrase_len > 0 && passphrase[passphrase_len - 1] == '\0')
+	/* The TPM excludes trailing zeros from the HMAC key. */
+	while (passphrase_len && !passphrase[passphrase_len - 1])
 		passphrase_len--;
 
-	auth->attrs = attributes;
-	key_len = auth->salted ? auth->digest_size : 0;
-	if (WARN_ON_ONCE((unsigned int)passphrase_len > TPM2_MAX_DIGEST_SIZE)) {
-		buf->flags |= TPM_BUF_INVALID;
-		return;
-	}
-	auth->session_value_len = key_len + passphrase_len;
+	auth->attrs = attributes | TPM2_SA_CONTINUE_SESSION;
+	auth->session_value_len = auth->session_key_len + passphrase_len;
 	if (passphrase_len)
-		memcpy(auth->session_value + key_len, passphrase, passphrase_len);
+		memcpy(auth->session_value + auth->session_key_len, passphrase, passphrase_len);
 
-	if (auth->session != tpm_buf_length(buf)) {
+	if (offset != tpm_buf_length(buf)) {
 		/* we're not the first session */
-		len = get_unaligned_be32(&buf->data[auth->session]);
-		if (4 + len + auth->session != tpm_buf_length(buf)) {
+		len = get_unaligned_be32(&buf->data[offset]);
+		if (sizeof(len) + len + offset != tpm_buf_length(buf)) {
 			WARN(1, "session length mismatch, cannot append");
 			buf->flags |= TPM_BUF_INVALID;
 			return;
@@ -210,7 +183,7 @@ void tpm_buf_append_hmac_session(struct tpm_chip *chip, u8 attributes,
 
 		/* add our new session */
 		len += 9 + 2 * auth->digest_size;
-		put_unaligned_be32(len, &buf->data[auth->session]);
+		put_unaligned_be32(len, &buf->data[offset]);
 	} else {
 		tpm_buf_append_u32(buf, 9 + 2 * auth->digest_size);
 	}
@@ -266,11 +239,23 @@ static void tpm2_kdfa(const struct tpm2_auth *auth, const u8 *key, u32 key_len,
 	memzero_explicit(block, sizeof(block));
 }
 
-static void tpm2_derive_cfb_key_iv(struct tpm2_auth *auth, const u8 *newer,
-				   const u8 *older)
+static void tpm2_crypt_parameter(const struct tpm2_auth *auth, u8 *data, u16 len,
+				 bool encrypt)
 {
+	const u8 *newer = encrypt ? auth->our_nonce : auth->tpm_nonce;
+	const u8 *older = encrypt ? auth->tpm_nonce : auth->our_nonce;
+	u8 key_iv[AES_KEY_BYTES + AES_BLOCK_SIZE];
+	struct aes_enckey key;
+
 	tpm2_kdfa(auth, auth->session_value, auth->session_value_len, "CFB",
-		  newer, older, sizeof(auth->scratch), auth->scratch);
+		  newer, older, sizeof(key_iv), key_iv);
+	aes_prepareenckey(&key, key_iv, AES_KEY_BYTES);
+	if (encrypt)
+		aescfb_encrypt(&key, data, data, len, key_iv + AES_KEY_BYTES);
+	else
+		aescfb_decrypt(&key, data, data, len, key_iv + AES_KEY_BYTES);
+	aes_zeroize_enckey(&key);
+	memzero_explicit(key_iv, sizeof(key_iv));
 }
 
 /* KDFe produces one digest using the salting key's Name algorithm. */
@@ -289,9 +274,9 @@ static void tpm2_kdfe(const struct tpm2_salt_key *key, const u8 *x, u8 *salt)
 	tcg_hash_final(alg, &ctx, salt);
 }
 
-static int tpm_buf_append_salt(struct tpm_buf *buf, struct tpm_chip *chip,
-			       struct tpm2_auth *auth)
+static int tpm_buf_append_salt(struct tpm_chip *chip, struct tpm2_auth *auth)
 {
+	struct tpm_buf *buf = tpm_chip_buf(chip);
 	struct crypto_kpp *kpp;
 	struct kpp_request *req;
 	DECLARE_CRYPTO_WAIT(wait);
@@ -380,32 +365,24 @@ static void tpm2_auth_hmac(const struct tpm2_auth *auth, const u8 *hash,
 }
 
 /**
- * tpm_buf_fill_hmac_session() - finalize the session HMAC
+ * tpm2_integrity_fill() - Fill in the command HMAC
  * @chip: the TPM chip structure
  *
- * This command must not be called until all of the parameters have
- * been appended to the command buffer otherwise the computed HMAC will be
- * incorrect.
+ * Encrypt the first parameter, if requested, before hashing the command.
  *
- * This function computes and fills in the session HMAC using the
- * session key and, if TPM2_SA_DECRYPT was specified, computes the
- * encryption key and encrypts the first parameter of the command
- * buffer with it.
- *
- * Ends the authorization session on failure.
+ * Return: 0 on success or -EIO after ending a malformed session.
  */
-int tpm_buf_fill_hmac_session(struct tpm_chip *chip)
+int tpm2_integrity_fill(struct tpm_chip *chip)
 {
 	struct tpm_buf *buf = tpm_chip_buf(chip);
 	struct tpm_header *head = (struct tpm_header *)buf->data;
-	off_t offset_s = TPM_HEADER_SIZE, offset_p;
+	off_t offset_s = tpm2_session_offset(buf), offset_p;
 	struct tpm2_auth *auth = chip->auth;
 	u8 cphash[TPM2_MAX_DIGEST_SIZE];
 	union tcg_hash_ctx sctx;
-	u32 cc, handles, val;
+	u32 cc, handles, auth_size;
 	u8 *hmac = NULL;
 	u32 attrs;
-	int ret;
 	int i;
 
 	if (!auth)
@@ -419,7 +396,6 @@ int tpm_buf_fill_hmac_session(struct tpm_chip *chip)
 	i = tpm2_find_cc(chip, cc);
 	if (i < 0) {
 		dev_err(&chip->dev, "command 0x%08x not found\n", cc);
-		ret = -EIO;
 		goto err;
 	}
 
@@ -427,66 +403,35 @@ int tpm_buf_fill_hmac_session(struct tpm_chip *chip)
 	auth->has_rhandle = attrs & BIT(TPM2_CC_ATTR_RHANDLE);
 
 	handles = (attrs >> TPM2_CC_ATTR_CHANDLES) & GENMASK(2, 0);
-	if (handles > AUTH_MAX_NAMES) {
-		ret = -EIO;
+	if (handles > AUTH_MAX_NAMES || handles != buf->handles)
 		goto err;
-	}
-	offset_s += handles * sizeof(u32);
-
-	if (!tpm_buf_read_u32(buf, &offset_s, &val)) {
-		ret = -EIO;
+	if (!tpm_buf_read_u32(buf, &offset_s, &auth_size) || auth_size > buf->length - offset_s)
 		goto err;
-	}
 
-	/* point offset_p to the start of the parameters */
-	offset_p = offset_s + val;
+	offset_p = offset_s + auth_size;
 	for (i = 1; offset_s < offset_p; i++) {
 		u32 handle;
 		u16 len;
-		u8 a;
+		u8 session_attrs;
 
-		if (!tpm_buf_read_u32(buf, &offset_s, &handle)) {
-			ret = -EIO;
+		if (!tpm_buf_read_u32(buf, &offset_s, &handle) ||
+		    !tpm_buf_read_u16(buf, &offset_s, &len) || len > offset_p - offset_s)
 			goto err;
-		}
-
-		/* nonce (already in auth) */
-		if (!tpm_buf_read_u16(buf, &offset_s, &len)) {
-			ret = -EIO;
+		offset_s += len; /* nonce */
+		if (!tpm_buf_read_u8(buf, &offset_s, &session_attrs) ||
+		    !tpm_buf_read_u16(buf, &offset_s, &len) || len > offset_p - offset_s)
 			goto err;
-		}
 
-		offset_s += len;
-
-		if (!tpm_buf_read_u8(buf, &offset_s, &a)) {
-			ret = -EIO;
-			goto err;
-		}
-
-		if (!tpm_buf_read_u16(buf, &offset_s, &len)) {
-			ret = -EIO;
-			goto err;
-		}
-
-		if (handle == auth->handle && auth->attrs == a) {
+		if (handle == auth->handle && auth->attrs == session_attrs) {
+			if (len != auth->digest_size || hmac)
+				goto err;
 			hmac = &buf->data[offset_s];
-			/*
-			 * save our session number so we know which
-			 * session in the response belongs to us
-			 */
-			auth->session = i;
+			auth->response_session = i;
 		}
-
 		offset_s += len;
-	}
-	if (offset_s != offset_p) {
-		dev_err(&chip->dev, "session length is incorrect\n");
-		ret = -EIO;
-		goto err;
 	}
 	if (!hmac) {
 		dev_err(&chip->dev, "could not find HMAC session\n");
-		ret = -EIO;
 		goto err;
 	}
 
@@ -495,26 +440,17 @@ int tpm_buf_fill_hmac_session(struct tpm_chip *chip)
 	if (auth->attrs & TPM2_SA_DECRYPT) {
 		u16 len;
 
-		tpm2_derive_cfb_key_iv(auth, auth->our_nonce, auth->tpm_nonce);
-
-		if (!tpm_buf_read_u16(buf, &offset_p, &len)) {
-			ret = -EIO;
+		if (!tpm_buf_read_u16(buf, &offset_p, &len) || len > buf->length - offset_p)
 			goto err;
-		}
-
-		aes_prepareenckey(&auth->aes_key, auth->scratch, AES_KEY_BYTES);
-		aescfb_encrypt(&auth->aes_key, &buf->data[offset_p],
-			       &buf->data[offset_p], len,
-			       auth->scratch + AES_KEY_BYTES);
-		/* reset p to beginning of parameters for HMAC */
-		offset_p -= 2;
+		tpm2_crypt_parameter(auth, &buf->data[offset_p], len, true);
 	}
 #endif
 
 	tcg_hash_init(auth->hash_alg, &sctx);
 	tcg_hash_update(auth->hash_alg, &sctx, &head->ordinal, sizeof(head->ordinal));
 	for (i = 0; i < handles; i++)
-		tcg_hash_update(auth->hash_alg, &sctx, auth->name[i], auth->name_size_tbl[i]);
+		tcg_hash_update(auth->hash_alg, &sctx, auth->names[i].data,
+				auth->names[i].size);
 	if (offset_s != tpm_buf_length(buf))
 		tcg_hash_update(auth->hash_alg, &sctx, &buf->data[offset_s],
 				tpm_buf_length(buf) - offset_s);
@@ -524,17 +460,17 @@ int tpm_buf_fill_hmac_session(struct tpm_chip *chip)
 
 err:
 	tpm2_end_auth_session(chip);
-	return ret;
+	return -EIO;
 }
 
 /**
- * tpm_buf_check_hmac_response() - check the TPM return HMAC for correctness
+ * tpm2_integrity_check() - Verify the response HMAC
  * @chip: the TPM chip structure
  * @rc: transport or TPM status
  *
  * Return: The original error, or the result of verifying the response.
  */
-int tpm_buf_check_hmac_response(struct tpm_chip *chip, int rc)
+int tpm2_integrity_check(struct tpm_chip *chip, int rc)
 {
 	struct tpm_buf *buf = tpm_chip_buf(chip);
 	struct tpm_header *head = (struct tpm_header *)buf->data;
@@ -552,7 +488,7 @@ int tpm_buf_check_hmac_response(struct tpm_chip *chip, int rc)
 		goto out_session;
 
 	rc = -EINVAL;
-	if (WARN_ON_ONCE(auth->session >= TPM_HEADER_SIZE))
+	if (WARN_ON_ONCE(!auth->response_session))
 		goto out;
 	if (tag != TPM2_ST_SESSIONS) {
 		dev_err(&chip->dev, "TPM: HMAC response check has no sessions tag\n");
@@ -567,7 +503,7 @@ int tpm_buf_check_hmac_response(struct tpm_chip *chip, int rc)
 	offset_p = offset_s;
 	offset_s += parm_len;
 	/* skip over any sessions before ours */
-	for (i = 0; i < auth->session - 1; i++) {
+	for (i = 1; i < auth->response_session; i++) {
 		if (!tpm_buf_read_u16(buf, &offset_s, &len))
 			goto out;
 
@@ -578,15 +514,9 @@ int tpm_buf_check_hmac_response(struct tpm_chip *chip, int rc)
 		offset_s += len;
 	}
 	/* TPM nonce */
-	if (!tpm_buf_read_u16(buf, &offset_s, &len))
+	if (!tpm_buf_read_u16(buf, &offset_s, &len) || len != auth->digest_size ||
+	    !tpm_buf_read(buf, &offset_s, len, auth->tpm_nonce))
 		goto out;
-
-	if (offset_s + len > tpm_buf_length(buf))
-		goto out;
-	if (len != auth->digest_size)
-		goto out;
-	memcpy(auth->tpm_nonce, &buf->data[offset_s], len);
-	offset_s += len;
 	if (!tpm_buf_read_u8(buf, &offset_s, &session_attrs) ||
 	    session_attrs != auth->attrs)
 		goto out;
@@ -617,18 +547,13 @@ int tpm_buf_check_hmac_response(struct tpm_chip *chip, int rc)
 	/* now do response decryption */
 #ifdef CONFIG_TCG_TPM2_HMAC
 	if (auth->attrs & TPM2_SA_ENCRYPT) {
-		tpm2_derive_cfb_key_iv(auth, auth->tpm_nonce, auth->our_nonce);
-
 		if (parm_len < sizeof(len) ||
 		    !tpm_buf_read_u16(buf, &offset_p, &len) ||
 		    len > parm_len - sizeof(len)) {
 			rc = -EINVAL;
 			goto out;
 		}
-		aes_prepareenckey(&auth->aes_key, auth->scratch, AES_KEY_BYTES);
-		aescfb_decrypt(&auth->aes_key, &buf->data[offset_p],
-			       &buf->data[offset_p], len,
-			       auth->scratch + AES_KEY_BYTES);
+		tpm2_crypt_parameter(auth, &buf->data[offset_p], len, false);
 	}
 #endif
 
@@ -644,18 +569,11 @@ out:
 		return rc;
 	}
 out_session:
-	if ((auth->attrs & TPM2_SA_CONTINUE_SESSION) == 0) {
-		if (rc)
-			/* manually close the session if it wasn't consumed */
-			tpm2_flush_context(chip, auth->handle);
-
-		kfree_sensitive(auth);
-		chip->auth = NULL;
-	} else {
-		/* reset for next use  */
-		auth->session = TPM_HEADER_SIZE;
-	}
-
+	/* Keep the session key, not the command's authorization value. */
+	memzero_explicit(auth->session_value + auth->session_key_len,
+			 auth->session_value_len - auth->session_key_len);
+	auth->session_value_len = auth->session_key_len;
+	auth->response_session = 0;
 	return rc;
 }
 
@@ -679,38 +597,55 @@ void tpm2_end_auth_session(struct tpm_chip *chip)
 }
 EXPORT_SYMBOL(tpm2_end_auth_session);
 
-#ifdef CONFIG_TCG_TPM2_HMAC
-static int tpm2_parse_start_auth_session(struct tpm2_auth *auth,
-					 struct tpm_buf *buf)
+enum tpm2_session_types {
+	TPM2_SE_HMAC	= 0x00,
+	TPM2_SE_POLICY	= 0x01,
+};
+
+static int tpm2_parse_start_auth_session(struct tpm_chip *chip,
+					 struct tpm2_auth *auth,
+					 enum tpm2_session_types type,
+					 u16 size, u32 *handle)
 {
-	struct tpm_header *head = (struct tpm_header *)buf->data;
-	u32 tot_len = be32_to_cpu(head->length);
+	struct tpm_buf *buf = tpm_chip_buf(chip);
 	off_t offset = TPM_HEADER_SIZE;
-	u16 val;
+	u16 nonce_len;
+	u32 session;
 
-	/* we're starting after the header so adjust the length */
-	tot_len -= TPM_HEADER_SIZE;
-
-	/* should have handle plus nonce */
-	if (tot_len != 4 + 2 + auth->digest_size)
-		return -EINVAL;
-
-	if (!tpm_buf_read_u32(buf, &offset, &auth->handle))
+	if (!tpm_buf_read_u32(buf, &offset, &session))
+		return -EIO;
+	if (tpm2_handle_mso(session) !=
+	    (type == TPM2_SE_POLICY ? TPM2_MSO_POLICY : TPM2_MSO_SESSION))
 		return -EIO;
 
-	if (!tpm_buf_read_u16(buf, &offset, &val))
+	if (!tpm_buf_read_u16(buf, &offset, &nonce_len) ||
+	    nonce_len != size || offset + nonce_len != tpm_buf_length(buf)) {
+		tpm2_flush_context(chip, session);
 		return -EIO;
+	}
 
-	if (val != auth->digest_size)
-		return -EINVAL;
-	memcpy(auth->tpm_nonce, &buf->data[offset], val);
-	/* now compute the session key from the nonces */
-	tpm2_kdfa(auth, auth->salt, auth->digest_size, "ATH",
-		  auth->tpm_nonce, auth->our_nonce, auth->digest_size, auth->session_value);
+	if (handle)
+		*handle = session;
+	if (!auth)
+		return 0;
+
+	auth->handle = session;
+	memcpy(auth->tpm_nonce, &buf->data[offset], nonce_len);
+#ifdef CONFIG_TCG_TPM2_HMAC
+	/* The salt and the policy session can use different hashes. */
+	if (tpm2_integrity_enabled(chip)) {
+		tpm2_kdfa(auth, auth->salt, tcg_hash_digestsize(chip->salt_key->hash_alg),
+			  "ATH", auth->tpm_nonce, auth->our_nonce, auth->digest_size,
+			  auth->session_value);
+		memzero_explicit(auth->salt, sizeof(auth->salt));
+		auth->session_key_len = auth->digest_size;
+	}
+#endif
 
 	return 0;
 }
 
+#ifdef CONFIG_TCG_TPM2_HMAC
 static int tpm2_load_salt_key(struct tpm_chip *chip, u32 *handle)
 {
 	struct tpm2_salt_key *key = chip->salt_key;
@@ -727,6 +662,81 @@ static int tpm2_load_salt_key(struct tpm_chip *chip, u32 *handle)
 	chip->flags |= TPM_CHIP_FLAG_DISABLE;
 	return -ENODEV;
 }
+#endif /* CONFIG_TCG_TPM2_HMAC */
+
+static int tpm2_start_session(struct tpm_chip *chip, enum tpm2_session_types type,
+			      bool track, u16 hash_alg, u32 *handle)
+{
+	bool salted = track && tpm2_integrity_enabled(chip);
+	unsigned int size = tcg_hash_digestsize(hash_alg);
+	struct tpm_buf *buf = tpm_chip_buf(chip);
+	u32 salt_handle = TPM2_RH_NULL;
+	u8 *nonce;
+	int rc;
+
+	if (!size)
+		return -EOPNOTSUPP;
+
+	struct tpm2_auth *auth __free(kfree_sensitive) = track ? kzalloc_obj(*auth) : NULL;
+
+	if (track) {
+		if (!auth)
+			return -ENOMEM;
+
+		auth->hash_alg = hash_alg;
+		auth->digest_size = size;
+	}
+
+#ifdef CONFIG_TCG_TPM2_HMAC
+	if (salted) {
+		rc = tpm2_load_salt_key(chip, &salt_handle);
+		if (rc)
+			return rc;
+	}
+#endif
+
+	tpm_buf_init(buf, TPM_BUFSIZE, TPM2_ST_NO_SESSIONS, TPM2_CC_START_AUTH_SESS);
+	tpm_buf_append_u32(buf, salt_handle);
+	tpm_buf_append_u32(buf, TPM2_RH_NULL);
+	tpm_buf_append_u16(buf, size);
+	nonce = tpm_buf_reserve(buf, size);
+	if (nonce) {
+		get_random_bytes(nonce, size);
+		if (auth)
+			memcpy(auth->our_nonce, nonce, size);
+	}
+
+#ifdef CONFIG_TCG_TPM2_HMAC
+	if (salted) {
+		rc = tpm_buf_append_salt(chip, auth);
+		if (rc) {
+			tpm2_flush_context(chip, salt_handle);
+			return rc;
+		}
+	}
+#endif
+	if (!salted)
+		tpm_buf_append_u16(buf, 0);
+
+	tpm_buf_append_u8(buf, type);
+	if (salted) {
+		tpm_buf_append_u16(buf, TCG_ALG_AES);
+		tpm_buf_append_u16(buf, AES_KEY_BITS);
+		tpm_buf_append_u16(buf, TCG_ALG_CFB);
+	} else {
+		tpm_buf_append_u16(buf, TCG_ALG_NULL);
+	}
+	tpm_buf_append_u16(buf, hash_alg);
+
+	rc = tpm_ret_to_err(tpm_transmit_cmd(chip, 0, "TPM2_StartAuthSession"));
+	if (!rc)
+		rc = tpm2_parse_start_auth_session(chip, auth, type, size, handle);
+	if (salted)
+		tpm2_flush_context(chip, salt_handle);
+	if (!rc && auth)
+		chip->auth = no_free_ptr(auth);
+	return rc;
+}
 
 /**
  * tpm2_start_auth_session() - Start or reuse a salted HMAC session
@@ -737,74 +747,39 @@ static int tpm2_load_salt_key(struct tpm_chip *chip, u32 *handle)
  */
 int tpm2_start_auth_session(struct tpm_chip *chip)
 {
-	struct tpm_buf *buf = tpm_chip_buf(chip);
-	struct tpm2_auth *auth;
-	u32 salt_handle;
-	int rc;
-
 	if (!tpm2_integrity_enabled(chip) || chip->auth)
 		return 0;
 
-	auth = kzalloc_obj(*auth);
-	if (!auth)
-		return -ENOMEM;
-
-	rc = tpm2_load_salt_key(chip, &salt_handle);
-	if (rc) {
-		kfree_sensitive(auth);
-		return rc;
-	}
-
-	auth->session = TPM_HEADER_SIZE;
-	auth->hash_alg = chip->salt_key->hash_alg;
-	auth->digest_size = tcg_hash_digestsize(auth->hash_alg);
-	auth->salted = true;
-
-	tpm_buf_init(buf, TPM_BUFSIZE, TPM2_ST_NO_SESSIONS, TPM2_CC_START_AUTH_SESS);
-	/* salt key handle */
-	tpm_buf_append_u32(buf, salt_handle);
-	/* bind key handle */
-	tpm_buf_append_u32(buf, TPM2_RH_NULL);
-	/* nonce caller */
-	get_random_bytes(auth->our_nonce, auth->digest_size);
-	tpm_buf_append_u16(buf, auth->digest_size);
-	tpm_buf_append(buf, auth->our_nonce, auth->digest_size);
-
-	/* append encrypted salt and squirrel away unencrypted in auth */
-	rc = tpm_buf_append_salt(buf, chip, auth);
-	if (rc) {
-		tpm2_flush_context(chip, salt_handle);
-		kfree_sensitive(auth);
-		return rc;
-	}
-	/* session type (HMAC, audit or policy) */
-	tpm_buf_append_u8(buf, 0x00 /* HMAC */);
-
-	/* symmetric encryption parameters */
-	/* symmetric algorithm */
-	tpm_buf_append_u16(buf, TCG_ALG_AES);
-	/* bits for symmetric algorithm */
-	tpm_buf_append_u16(buf, AES_KEY_BITS);
-	/* symmetric algorithm mode (must be CFB) */
-	tpm_buf_append_u16(buf, TCG_ALG_CFB);
-	/* hash algorithm for session */
-	tpm_buf_append_u16(buf, auth->hash_alg);
-
-	rc = tpm_ret_to_err(tpm_transmit_cmd(chip, 0, "TPM2_StartAuthSession"));
-	if (!rc)
-		rc = tpm2_parse_start_auth_session(auth, buf);
-	tpm2_flush_context(chip, salt_handle);
-
-	if (rc == TPM2_RC_SUCCESS) {
-		chip->auth = auth;
-		return 0;
-	}
-
-	kfree_sensitive(auth);
-	return rc;
+	return tpm2_start_session(chip, TPM2_SE_HMAC, true, chip->salt_key->hash_alg, NULL);
 }
 EXPORT_SYMBOL(tpm2_start_auth_session);
 
+/**
+ * tpm2_start_policy_session() - Start a policy session
+ * @chip: TPM chip
+ * @auth_value: Track the session for PolicyAuthValue HMAC authorization
+ * @hash_alg: Name algorithm of the object to authorize
+ * @handle: Returned policy session handle
+ *
+ * A tracked session replaces the chip's cached authorization session. It is
+ * salted when bus protection is enabled. The caller must end it with
+ * tpm2_end_auth_session() before calling tpm_put_ops(). An untracked session
+ * remains unsalted and must be flushed with tpm2_flush_context().
+ *
+ * Context: Sleepable context with chip operations held via tpm_try_get_ops().
+ *
+ * Return: 0 on success or a negative error code.
+ */
+int tpm2_start_policy_session(struct tpm_chip *chip, bool auth_value, u16 hash_alg, u32 *handle)
+{
+	if (auth_value)
+		tpm2_end_auth_session(chip);
+
+	return tpm2_start_session(chip, TPM2_SE_POLICY, auth_value, hash_alg, handle);
+}
+EXPORT_SYMBOL_GPL(tpm2_start_policy_session);
+
+#ifdef CONFIG_TCG_TPM2_HMAC
 /**
  * tpm2_integrity_init() - Create and save the salting primary when requested
  * @chip: TPM chip
