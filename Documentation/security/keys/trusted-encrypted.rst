@@ -2,13 +2,10 @@
 Trusted and Encrypted Keys
 ==========================
 
-Trusted and Encrypted Keys are two new key types added to the existing kernel
-key ring service.  Both of these new types are variable length symmetric keys,
-and in both cases all keys are created in the kernel, and user space sees,
-stores, and loads only encrypted blobs.  Trusted Keys require the availability
-of a Trust Source for greater security, while Encrypted Keys can be used on any
-system. All user level blobs, are displayed and loaded in hex ASCII for
-convenience, and are integrity verified.
+Trusted and Encrypted Keys are variable-length symmetric keys. Trusted Keys
+use a trust source; Encrypted Keys use a trusted or user key as the master
+key. Userspace saves and restores kernel-generated keys as hex-encoded,
+integrity-protected encrypted blobs.
 
 Trusted Keys as Protected key
 =============================
@@ -247,8 +244,8 @@ TPM 1.2: By default, trusted keys are sealed under the SRK, which has the
 default authorization value (20 bytes of 0s).  This can be set at takeownership
 time with the TrouSerS utility: "tpm_takeownership -u -z".
 
-TPM 2.0: The user must first create a storage key and make it persistent, so the
-key is available after reboot. This can be done using the following commands.
+TPM 2.0: Use a `hierarchy handle <TPM 2.0 ASN.1 Key Format_>`_ or create a
+persistent storage key.
 
 With the IBM TSS 2 stack::
 
@@ -266,36 +263,35 @@ Or with the Intel TSS 2 stack::
 Usage::
 
     keyctl add trusted name "new keylen [options]" ring
-    keyctl add trusted name "load hex_blob [pcrlock=pcrnum]" ring
+    keyctl add trusted name "load hex_blob [options]" ring
     keyctl update key "update [options]"
     keyctl print keyid
 
     options:
-       keyhandle=    ascii hex value of sealing key
-                       TPM 1.2: default 0x40000000 (SRK)
-                       TPM 2.0: no default; must be passed every time
-       keyauth=	     ascii hex auth for sealing key default 0x00...i
-                     (40 ascii zeros)
-       blobauth=     ascii hex auth for sealed data default 0x00...
-                     (40 ascii zeros)
-       pcrinfo=	     ascii hex of PCR_INFO or PCR_INFO_LONG (no default)
-       pcrlock=	     pcr number to be extended to "lock" blob
-       migratable=   0|1 indicating permission to reseal to new PCR values,
-                     default 1 (resealing allowed)
-       hash=         hash algorithm name as a string. For TPM 1.x the only
-                     allowed value is sha1. For TPM 2.x the allowed values
-                     are sha1, sha256, sha384, sha512 and sm3-256.
-       policydigest= digest for the authorization policy. must be calculated
-                     with the same hash algorithm as specified by the 'hash='
-                     option.
-       policyhandle= handle to an authorization policy session that defines the
-                     same policy and with the same hash algorithm as was used to
-                     seal the key.
+       keyhandle=    parent handle in hex
+                       TPM 1.2: defaults to the SRK (0x40000000)
+                       TPM 2.0: required for new, update and legacy blobs;
+                                load uses the parent stored in a TPMKey
+       keyauth=      parent authorization (40 hex digits, default all zeros)
+       blobauth=     sealed data authorization
+                       TPM 1.2: 40 hex digits, default all zeros
+                       TPM 2.0: empty by default; exactly 40 hex digits encode
+                                20 bytes. Other values are literal passwords
+                                without spaces or tabs, up to 64 bytes.
+                                Sealing limits the length to the digest size.
+       pcrinfo=      TPM 1.2 PCR_INFO or PCR_INFO_LONG in hex
+       pcrlock=      extend this PCR after sealing or unsealing
+                     (0 disables; requires CAP_SYS_ADMIN)
+       migratable=   allow resealing (1, default) or forbid it (0)
+       hash=         TPM 1.2: sha1
+                     TPM 2.0: sha256 (default), sha1, sha384, sha512 or sm3-256
+       policydigest= TPM 2.0 policy digest in hex. Place hash= before this
+                     option. new and update store the digest, not the commands.
+       policyhandle= TPM 2.0 session handle in hex for load. Match the sealing
+                     policy and hash algorithm.
 
-"keyctl print" returns an ascii hex copy of the sealed key, which is in standard
-TPM_STORED_DATA format.  The key length for new keys are always in bytes.
-Trusted Keys can be 32 - 128 bytes (256 - 1024 bits), the upper limit is to fit
-within the 2048 bit SRK (RSA) keylength, with all necessary structure/padding.
+``new`` takes a key length of 32 to 128 bytes. ``keyctl print`` returns the
+sealed blob in hex.
 
 Trusted Keys usage: TEE
 -----------------------
@@ -395,13 +391,8 @@ Where::
 Examples of trusted and encrypted key usage
 -------------------------------------------
 
-Create and save a trusted key named "kmk" of length 32 bytes.
-
-Note: When using a TPM 2.0 with a persistent key with handle 0x81000001,
-append 'keyhandle=0x81000001' to statements between quotes, such as
-"new 32 keyhandle=0x81000001".
-
-::
+Create and save a 32-byte key under the TPM 1.2 SRK. For a persistent TPM 2.0
+parent, replace ``new 32`` with ``new 32 keyhandle=0x81000001``::
 
     $ keyctl add trusted kmk "new 32" @u
     440502848
@@ -553,59 +544,122 @@ but may expand to other usages that require 32 bytes payload.
 TPM 2.0 ASN.1 Key Format
 ------------------------
 
-The TPM 2.0 ASN.1 key format is designed to be easily recognisable,
-even in binary form (fixing a problem we had with the TPM 1.2 ASN.1
-format) and to be extensible for additions like importable keys and
-policy::
+``load`` accepts TPMKey blobs up to 2048 bytes, including keys sealed in
+userspace. ``type`` must be ``2.23.133.10.1.5`` (1 to 128 bytes of sealed
+data)::
 
     TPMKey ::= SEQUENCE {
-        type		OBJECT IDENTIFIER
-        emptyAuth	[0] EXPLICIT BOOLEAN OPTIONAL
-        parent		INTEGER
-        pubkey		OCTET STRING
-        privkey		OCTET STRING
+        type         OBJECT IDENTIFIER,
+        emptyAuth    [0] EXPLICIT BOOLEAN OPTIONAL,
+        policy       [1] EXPLICIT SEQUENCE OF TPMPolicy OPTIONAL,
+        secret       [2] EXPLICIT OCTET STRING OPTIONAL,
+        authPolicy   [3] EXPLICIT SEQUENCE OF TPMAuthPolicy OPTIONAL,
+        description  [4] EXPLICIT UTF8String OPTIONAL,
+        rsaParent    [5] EXPLICIT BOOLEAN OPTIONAL,
+        parent       INTEGER,
+        pubkey       OCTET STRING,
+        privkey      OCTET STRING
     }
 
-type is what distinguishes the key even in binary form since the OID
-is provided by the TCG to be unique and thus forms a recognizable
-binary pattern at offset 3 in the key.  The OIDs currently made
-available are::
+``pubkey`` and ``privkey`` contain ``TPM2B_PUBLIC`` and ``TPM2B_PRIVATE``,
+respectively, including their two-byte size fields. The kernel sets
+``emptyAuth`` to true for empty authorization and omits it otherwise.
+``load`` ignores ``emptyAuth`` and ``description``. Omit ``secret`` and
+omit ``rsaParent`` or set it to false.
 
-    2.23.133.10.1.3 TPM Loadable key.  This is an asymmetric key (Usually
-                    RSA2048 or Elliptic Curve) which can be imported by a
-                    TPM2_Load() operation.
+``parent`` identifies a storage key or a hierarchy: owner (``0x40000001``),
+endorsement (``0x4000000b``) or platform (``0x4000000c``). A hierarchy
+requires ``CAP_SYS_ADMIN``, empty hierarchy authorization and all-zero
+``keyauth=``. The kernel creates a TCG H-2 storage primary (ECC P-256,
+SHA-256, empty authorization) and flushes it after use.
 
-    2.23.133.10.1.4 TPM Importable Key.  This is an asymmetric key (Usually
-                    RSA2048 or Elliptic Curve) which can be imported by a
-                    TPM2_Import() operation.
+Seal and reload under the owner hierarchy::
 
-    2.23.133.10.1.5 TPM Sealed Data.  This is a set of data (up to 128
-                    bytes) which is sealed by the TPM.  It usually
-                    represents a symmetric key and must be unsealed before
-                    use.
+    id=$(keyctl add trusted disk "new 32 keyhandle=40000001" @u)
+    blob=$(keyctl print "$id")
+    keyctl unlink "$id" @u
+    keyctl add trusted disk "load $blob" @u
 
-The trusted key code only uses the TPM Sealed Data OID.
+Embedded policies
+~~~~~~~~~~~~~~~~~
 
-emptyAuth is true if the key has well known authorization "".  If it
-is false or not present, the key requires an explicit authorization
-phrase.  This is used by most user space consumers to decide whether
-to prompt for a password.
+``load`` checks the embedded policy digest against the public area before
+TPM access, then replays ``policy``. The digest and session use the object's
+Name algorithm (SHA-1, SHA-256, SHA-384 or SHA-512), independent of PCR banks
+and ``tpm.integrity_hash``.
 
-parent represents the parent key handle, either in the 0x81 MSO space,
-like 0x81000001 for the RSA primary storage key.  Userspace programmes
-also support specifying the primary handle in the 0x40 MSO space.  If
-this happens the Elliptic Curve variant of the primary key using the
-TCG defined template will be generated on the fly into a volatile
-object and used as the parent.  The current kernel code only supports
-the 0x81 MSO form.
+Keys with embedded policies reject ``policyhandle=`` and ``keyctl update``.
+Empty top-level sequences count as absent. ``policy`` and ``authPolicy``
+allow 24 commands in total::
 
-pubkey is the binary representation of TPM2B_PRIVATE excluding the
-initial TPM2B header, which can be reconstructed from the ASN.1 octet
-string length.
+    TPMPolicy ::= SEQUENCE {
+        commandCode    [0] EXPLICIT INTEGER,
+        commandPolicy  [1] EXPLICIT OCTET STRING
+    }
 
-privkey is the binary representation of TPM2B_PUBLIC excluding the
-initial TPM2B header which can be reconstructed from the ASN.1 octed
-string length.
+``commandPolicy`` contains only the following parameters in TPM byte order
+(``||`` denotes concatenation)::
+
+    PolicyPCR           PCR selection || digest without size
+    PolicyAuthValue     no parameters
+    PolicyCommandCode   command code (4 bytes)
+    PolicyLocality      locality (1 byte)
+    PolicyCounterTimer  operand without size || offset (2 bytes) || op (2 bytes)
+    PolicyOR            TPML_DIGEST (2 to 8 digests)
+    PolicyAuthorize     TPM2B_PUBLIC || TPM2B_DIGEST || TPMT_SIGNATURE
+
+Embedded policies ignore ``blobauth=`` unless ``PolicyAuthValue`` requires
+it for HMAC authorization. ``PolicyPassword`` requires ``policyhandle=``,
+no embedded policy and ``blobauth=`` for a nonempty password.
+:doc:`Bus protection <../tpm/tpm-security>` encrypts the unseal response
+when enabled (off by default).
+
+Policy branches
+~~~~~~~~~~~~~~~
+
+List alternatives in ``authPolicy``. Start ``policy`` with ``PolicyOR`` or
+``PolicyAuthorize``, followed by the commands common to all branches::
+
+    TPMAuthPolicy ::= SEQUENCE {
+        name    [0] EXPLICIT UTF8String OPTIONAL,
+        policy  [1] EXPLICIT SEQUENCE OF TPMPolicy
+    }
+
+The kernel tries branches in order, restarting the session on a PCR,
+counter/timer or signature mismatch. It runs the common commands after the
+first match.
+
+Use ``PolicyOR`` for states known at sealing time::
+
+    policy:        PolicyOR (digest 0, digest 1), PolicyAuthValue
+    authPolicy[0]: PolicyPCR (SHA-256 PCR 7)
+    authPolicy[1]: PolicyPCR (SHA-256 PCR 5)
+
+Each digest must match the corresponding nonempty branch in list order.
+Only ``PolicyPCR`` and ``PolicyCounterTimer`` are valid in these branches.
+
+Use ``PolicyAuthorize`` to approve a new image without resealing the key::
+
+    policy:        PolicyAuthorize (key, ref, TPM_ALG_NULL)
+    authPolicy[0]: PolicyPCR (image A), PolicyAuthorize (key, ref, sigA)
+    authPolicy[1]: PolicyPCR (image B), PolicyAuthorize (key, ref, sigB)
+
+End each branch with ``PolicyAuthorize`` using the same key and ``policyRef``
+as the main policy. Only ``PolicyPCR``, ``PolicyCounterTimer`` and
+``PolicyCommandCode`` may precede it. The kernel skips branches restricted
+to commands other than ``TPM2_Unseal``.
+
+Sign ``approvedPolicy || policyRef`` without size fields. ``approvedPolicy``
+is the branch digest before ``PolicyAuthorize``. Use RSASSA, RSA-PSS or
+ECDSA with the signing key's Name algorithm. Deleting a branch does not
+revoke its signature.
+
+Sign a PCR policy with the EC key ``signer.pem`` and load the sealed key
+into the user keyring (``@u``)::
+
+    tpm2sh seal 40000001 sha384 -I volume.key -O signed.pem \
+        --policy 'sha256:signer.pem:pcr(sha256:7,11)' --policy 'cc(unseal)'
+    tpm2sh load 40000001 --kernel volume -I signed.pem
 
 DCP Blob Format
 ---------------
