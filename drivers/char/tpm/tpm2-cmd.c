@@ -237,15 +237,12 @@ int tpm2_get_random(struct tpm_chip *chip, u8 *dest, size_t max)
 	if (err)
 		return err;
 
-	tag = tpm2_chip_auth(chip) ? TPM2_ST_SESSIONS : TPM2_ST_NO_SESSIONS;
+	tag = tpm2_integrity_enabled(chip) ? TPM2_ST_SESSIONS : TPM2_ST_NO_SESSIONS;
 	tpm_buf_init(buf, tag, TPM2_CC_GET_RANDOM);
 
 	for (;;) {
 		if (tag == TPM2_ST_SESSIONS)
-			tpm_buf_append_hmac_session(chip,
-						    TPM2_SA_ENCRYPT |
-						    TPM2_SA_CONTINUE_SESSION,
-						    NULL, 0);
+			tpm_buf_append_hmac_session(chip, TPM2_SA_ENCRYPT, NULL, 0);
 		tpm_buf_append_u16(buf, num_bytes);
 
 		err = tpm_transmit_cmd(chip, offsetof(struct tpm2_get_random_out, buffer),

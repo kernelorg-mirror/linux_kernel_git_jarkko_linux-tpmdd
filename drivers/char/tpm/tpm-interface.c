@@ -317,7 +317,7 @@ ssize_t tpm_transmit_cmd(struct tpm_chip *chip, size_t min_rsp_body_length, cons
 	}
 
 	if (hmac) {
-		rc = tpm_buf_fill_hmac_session(chip);
+		rc = tpm2_integrity_fill(chip);
 		if (rc)
 			return rc;
 	}
@@ -343,7 +343,7 @@ ssize_t tpm_transmit_cmd(struct tpm_chip *chip, size_t min_rsp_body_length, cons
 		buf->length = len;
 out:
 	if (hmac)
-		return tpm_buf_check_hmac_response(chip, rc);
+		return tpm2_integrity_check(chip, rc);
 	return rc;
 }
 EXPORT_SYMBOL_GPL(tpm_transmit_cmd);

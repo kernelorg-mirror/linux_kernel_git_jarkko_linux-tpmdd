@@ -570,9 +570,9 @@ static int tpm2_unseal_cmd(struct tpm_chip *chip,
 		tpm_buf_append_u16(buf, private->blobauth_len);
 		tpm_buf_append(buf, private->blobauth, private->blobauth_len);
 
-		if (tpm2_chip_auth(chip))
-			tpm_buf_append_hmac_session(chip, TPM2_SA_ENCRYPT,
-						    NULL, 0);
+		/* Keep the response encryption key independent of the authValue. */
+		if (tpm2_integrity_enabled(chip))
+			tpm_buf_append_hmac_session(chip, TPM2_SA_ENCRYPT, NULL, 0);
 	}
 
 	rc = tpm_transmit_cmd(chip, 6, "TPM2_Unseal");

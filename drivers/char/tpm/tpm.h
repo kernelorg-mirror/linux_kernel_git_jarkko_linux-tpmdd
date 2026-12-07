@@ -157,8 +157,8 @@ void tpm_bios_log_teardown(struct tpm_chip *chip);
 int tpm_dev_common_init(void);
 void tpm_dev_common_exit(void);
 
-int tpm_buf_fill_hmac_session(struct tpm_chip *chip);
-int tpm_buf_check_hmac_response(struct tpm_chip *chip, int rc);
+int tpm2_integrity_fill(struct tpm_chip *chip);
+int tpm2_integrity_check(struct tpm_chip *chip, int rc);
 
 struct tpm2_salt_key {
 	u32 hierarchy;

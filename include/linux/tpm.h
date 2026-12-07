@@ -291,25 +291,13 @@ static inline bool tpm2_integrity_enabled(const struct tpm_chip *chip)
 	return IS_ENABLED(CONFIG_TCG_TPM2_HMAC) && chip->salt_key;
 }
 
-static inline struct tpm2_auth *tpm2_chip_auth(struct tpm_chip *chip)
-{
-	return chip->auth;
-}
-
 int tpm_buf_append_name(struct tpm_chip *chip, u32 handle,
 			const void *name, u16 name_size);
 void tpm_buf_append_hmac_session(struct tpm_chip *chip, u8 attributes,
-				 const u8 *passphrase, int passphrase_len);
+				 const u8 *passphrase, unsigned int passphrase_len);
 
-#ifdef CONFIG_TCG_TPM2_HMAC
 int tpm2_start_auth_session(struct tpm_chip *chip);
-#else
-static inline int tpm2_start_auth_session(struct tpm_chip *chip)
-{
-	return 0;
-}
-#endif
-
+int tpm2_start_policy_session(struct tpm_chip *chip, bool auth_value, u16 hash_alg, u32 *handle);
 void tpm2_end_auth_session(struct tpm_chip *chip);
 
 #endif
