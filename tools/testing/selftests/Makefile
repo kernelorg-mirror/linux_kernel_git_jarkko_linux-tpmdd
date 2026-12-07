@@ -122,6 +122,7 @@ TARGETS += riscv
 TARGETS += rlimits
 TARGETS += rseq
 TARGETS += rtc
+TARGETS += runfd
 TARGETS += rust
 TARGETS += sched/deadline
 TARGETS += sched_ext

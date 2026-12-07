@@ -24920,6 +24920,7 @@ S:	Maintained
 F:	include/linux/runfd.h
 F:	include/uapi/linux/runfd.h
 F:	kernel/runfd.c
+F:	tools/testing/selftests/runfd/
 
 RUNTIME VERIFICATION (RV)
 M:	Steven Rostedt <rostedt@goodmis.org>
