@@ -24,12 +24,16 @@ struct tpm2_policy {
 	struct tpm2_policy_cmd cmds[TPM2_MAX_POLICY_COMMANDS];
 };
 
-struct tpm2_key_context {
+struct tpm2_key_blob {
 	const u8 *pub;
 	const u8 *priv;
-	u32 parent;
 	u32 pub_len;
 	u32 priv_len;
+};
+
+struct tpm2_key_context {
+	struct tpm2_key_blob blob;
+	u32 parent;
 	struct tpm2_policy *policy;
 };
 

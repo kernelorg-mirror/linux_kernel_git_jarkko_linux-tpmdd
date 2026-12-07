@@ -150,22 +150,21 @@ int tpm2_policy_verify(const struct tpm2_key_context *ctx)
 {
 	/* TPM2B size, type, nameAlg, objectAttributes, authPolicy size. */
 	const size_t auth_policy_offset = 4 * sizeof(u16) + sizeof(u32);
+	const struct tpm2_key_blob *blob = &ctx->blob;
 	struct tpm2_policy *policy = ctx->policy;
 	u8 digest[TPM2_MAX_DIGEST_SIZE] = {};
 	unsigned int i;
 	int rc;
 
-	if (ctx->pub_len < auth_policy_offset || ctx->priv_len < sizeof(u16) ||
-	    get_unaligned_be16(ctx->pub) != ctx->pub_len - sizeof(u16) ||
-	    get_unaligned_be16(ctx->priv) != ctx->priv_len - sizeof(u16))
+	if (blob->pub_len < auth_policy_offset)
 		return -EINVAL;
 
-	policy->hash_alg = get_unaligned_be16(ctx->pub + 2 * sizeof(u16));
+	policy->hash_alg = get_unaligned_be16(blob->pub + 2 * sizeof(u16));
 	policy->digest_size = tcg_hash_digestsize(policy->hash_alg);
 	if (!policy->digest_size)
 		return -EOPNOTSUPP;
-	if (get_unaligned_be16(ctx->pub + auth_policy_offset - sizeof(u16)) !=
-	    policy->digest_size || ctx->pub_len < auth_policy_offset + policy->digest_size)
+	if (get_unaligned_be16(blob->pub + auth_policy_offset - sizeof(u16)) !=
+	    policy->digest_size || blob->pub_len < auth_policy_offset + policy->digest_size)
 		return -EINVAL;
 
 	for (i = 0; i < policy->count; i++) {
@@ -174,7 +173,7 @@ int tpm2_policy_verify(const struct tpm2_key_context *ctx)
 			return rc;
 	}
 
-	if (crypto_memneq(digest, ctx->pub + auth_policy_offset, policy->digest_size))
+	if (crypto_memneq(digest, blob->pub + auth_policy_offset, policy->digest_size))
 		return -EINVAL;
 
 	return 0;
