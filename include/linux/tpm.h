@@ -165,8 +165,8 @@ struct tpm_chip {
 	u8 null_key_name[TPM2_NULL_NAME_SIZE];
 	u8 null_ec_key_x[EC_PT_SZ];
 	u8 null_ec_key_y[EC_PT_SZ];
-	struct tpm2_auth *auth;
 #endif
+	struct tpm2_auth *auth;
 };
 
 /**
@@ -265,6 +265,7 @@ extern int tpm_get_random(struct tpm_chip *chip, u8 *data, size_t max);
 extern struct tpm_chip *tpm_default_chip(void);
 void tpm2_flush_context(struct tpm_chip *chip, u32 handle);
 int tpm2_find_hash_alg(unsigned int crypto_id);
+int tpm2_read_public(struct tpm_chip *chip, u32 handle, void *name);
 #else
 static inline int tpm_is_tpm2(struct tpm_chip *chip)
 {
@@ -295,11 +296,7 @@ static inline struct tpm_chip *tpm_default_chip(void)
 
 static inline struct tpm2_auth *tpm2_chip_auth(struct tpm_chip *chip)
 {
-#ifdef CONFIG_TCG_TPM2_HMAC
 	return chip->auth;
-#else
-	return NULL;
-#endif
 }
 
 int tpm_buf_append_name(struct tpm_chip *chip, u32 handle,
@@ -308,24 +305,14 @@ void tpm_buf_append_hmac_session(struct tpm_chip *chip, u8 attributes,
 				 const u8 *passphrase, int passphrase_len);
 
 #ifdef CONFIG_TCG_TPM2_HMAC
-
-int tpm2_read_public(struct tpm_chip *chip, u32 handle, void *name);
 int tpm2_start_auth_session(struct tpm_chip *chip);
-void tpm2_end_auth_session(struct tpm_chip *chip);
 #else
-#include <linux/unaligned.h>
-
-static inline int tpm2_read_public(struct tpm_chip *chip, u32 handle, void *name)
-{
-	return -EOPNOTSUPP;
-}
 static inline int tpm2_start_auth_session(struct tpm_chip *chip)
 {
 	return 0;
 }
-static inline void tpm2_end_auth_session(struct tpm_chip *chip)
-{
-}
-#endif	/* CONFIG_TCG_TPM2_HMAC */
+#endif
+
+void tpm2_end_auth_session(struct tpm_chip *chip);
 
 #endif

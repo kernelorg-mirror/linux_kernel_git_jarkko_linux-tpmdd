@@ -156,25 +156,17 @@ void tpm_bios_log_teardown(struct tpm_chip *chip);
 int tpm_dev_common_init(void);
 void tpm_dev_common_exit(void);
 
-#ifdef CONFIG_TCG_TPM2_HMAC
-int tpm2_sessions_init(struct tpm_chip *chip);
 int tpm_buf_fill_hmac_session(struct tpm_chip *chip);
 int tpm_buf_check_hmac_response(struct tpm_chip *chip, int rc);
+
+#ifdef CONFIG_TCG_TPM2_HMAC
+int tpm2_sessions_init(struct tpm_chip *chip);
 #else
 static inline int tpm2_sessions_init(struct tpm_chip *chip)
 {
 	return 0;
 }
 
-static inline int tpm_buf_fill_hmac_session(struct tpm_chip *chip)
-{
-	return 0;
-}
-
-static inline int tpm_buf_check_hmac_response(struct tpm_chip *chip, int rc)
-{
-	return rc;
-}
 #endif
 
 #endif
