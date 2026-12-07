@@ -438,8 +438,9 @@ static int tpm2_unseal_cmd(struct tpm_chip *chip,
 	struct trusted_key_tpm *private = options->private;
 	struct tpm_buf *buf = tpm_chip_buf(chip);
 	u8 blob_name[TPM2_MAX_NAME_SIZE];
-	u16 blob_name_size = 0;
-	u16 data_len;
+	u16 blob_name_size = 0, data_len;
+	off_t offset = TPM_HEADER_SIZE;
+	u32 param_len;
 	u8 *data;
 	int rc;
 
@@ -489,32 +490,26 @@ static int tpm2_unseal_cmd(struct tpm_chip *chip,
 	}
 
 	rc = tpm_transmit_cmd(chip, 6, "TPM2_Unseal");
-	if (!rc) {
-		data_len = be16_to_cpup(
-			(__be16 *)&buf->data[TPM_HEADER_SIZE + 4]);
-		if (data_len < MIN_KEY_SIZE ||  data_len > MAX_KEY_SIZE)
-			return -EFAULT;
+	if (rc)
+		return tpm_ret_to_err(rc);
 
-		if (tpm_buf_length(buf) < TPM_HEADER_SIZE + 6 + data_len)
-			return -EFAULT;
-		data = &buf->data[TPM_HEADER_SIZE + 6];
+	if (get_unaligned_be16(buf->data) != TPM2_ST_SESSIONS ||
+	    !tpm_buf_read_u32(buf, &offset, &param_len) ||
+	    !tpm_buf_read_u16(buf, &offset, &data_len) ||
+	    data_len < MIN_KEY_SIZE || data_len > MAX_KEY_SIZE ||
+	    param_len != sizeof(data_len) + data_len ||
+	    offset + data_len > tpm_buf_length(buf))
+		return -EFAULT;
 
-		if (payload->old_format) {
-			/* migratable flag is at the end of the key */
-			memcpy(payload->key, data, data_len - 1);
-			payload->key_len = data_len - 1;
-			payload->migratable = data[data_len - 1];
-		} else {
-			/*
-			 * migratable flag already collected from key
-			 * attributes
-			 */
-			memcpy(payload->key, data, data_len);
-			payload->key_len = data_len;
-		}
+	data = &buf->data[offset];
+	if (payload->old_format) {
+		/* The migratable flag is at the end of the legacy payload. */
+		data_len--;
+		payload->migratable = data[data_len];
 	}
-
-	return tpm_ret_to_err(rc);
+	memcpy(payload->key, data, data_len);
+	payload->key_len = data_len;
+	return 0;
 }
 
 /**
