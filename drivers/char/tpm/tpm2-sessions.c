@@ -852,13 +852,13 @@ int tpm2_start_auth_session(struct tpm_chip *chip)
 
 	/* symmetric encryption parameters */
 	/* symmetric algorithm */
-	tpm_buf_append_u16(buf, TPM_ALG_AES);
+	tpm_buf_append_u16(buf, TCG_ALG_AES);
 	/* bits for symmetric algorithm */
 	tpm_buf_append_u16(buf, AES_KEY_BITS);
 	/* symmetric algorithm mode (must be CFB) */
-	tpm_buf_append_u16(buf, TPM_ALG_CFB);
+	tpm_buf_append_u16(buf, TCG_ALG_CFB);
 	/* hash algorithm for session */
-	tpm_buf_append_u16(buf, TPM_ALG_SHA256);
+	tpm_buf_append_u16(buf, TCG_ALG_SHA256);
 
 	rc = tpm_ret_to_err(tpm_transmit_cmd(chip, 0, "TPM2_StartAuthSession"));
 	if (!rc)
@@ -938,7 +938,7 @@ static int tpm2_parse_create_primary(struct tpm_chip *chip, struct tpm_buf *buf,
 	if (offset_r > param_len || offset_r > tpm_buf_length(buf))
 		goto err_inval;
 
-	put_unaligned_be16(TPM_ALG_SHA256, resp_name);
+	put_unaligned_be16(TCG_ALG_SHA256, resp_name);
 	sha256(&buf->data[offset_t], len, resp_name + 2);
 
 	/* validate the public key */
@@ -946,14 +946,14 @@ static int tpm2_parse_create_primary(struct tpm_chip *chip, struct tpm_buf *buf,
 		goto err;
 
 	/* key type (must be what we asked for) */
-	if (val != TPM_ALG_ECC)
+	if (val != TCG_ALG_ECC)
 		goto err_inval;
 
 	if (!tpm_buf_read_u16(buf, &offset_t, &val))
 		goto err;
 
 	/* name algorithm */
-	if (val != TPM_ALG_SHA256)
+	if (val != TCG_ALG_SHA256)
 		goto err_inval;
 
 	if (!tpm_buf_read_u32(buf, &offset_t, &val32))
@@ -972,7 +972,7 @@ static int tpm2_parse_create_primary(struct tpm_chip *chip, struct tpm_buf *buf,
 	/* symmetric key parameters */
 	if (!tpm_buf_read_u16(buf, &offset_t, &val))
 		goto err;
-	if (val != TPM_ALG_AES)
+	if (val != TCG_ALG_AES)
 		goto err_inval;
 
 	/* symmetric key length */
@@ -984,13 +984,13 @@ static int tpm2_parse_create_primary(struct tpm_chip *chip, struct tpm_buf *buf,
 	/* symmetric encryption scheme */
 	if (!tpm_buf_read_u16(buf, &offset_t, &val))
 		goto err;
-	if (val != TPM_ALG_CFB)
+	if (val != TCG_ALG_CFB)
 		goto err_inval;
 
 	/* signing scheme */
 	if (!tpm_buf_read_u16(buf, &offset_t, &val))
 		goto err;
-	if (val != TPM_ALG_NULL)
+	if (val != TCG_ALG_NULL)
 		goto err_inval;
 
 	/* ECC Curve */
@@ -1002,7 +1002,7 @@ static int tpm2_parse_create_primary(struct tpm_chip *chip, struct tpm_buf *buf,
 	/* KDF Scheme */
 	if (!tpm_buf_read_u16(buf, &offset_t, &val))
 		goto err;
-	if (val != TPM_ALG_NULL)
+	if (val != TCG_ALG_NULL)
 		goto err_inval;
 
 	/* extract public key (x and y points) */
@@ -1164,18 +1164,18 @@ static int tpm2_create_primary(struct tpm_chip *chip, u32 hierarchy,
 		.in_sensitive.size = cpu_to_be16(sizeof(body.in_sensitive.sensitive)),
 		.in_public.size = cpu_to_be16(sizeof(body.in_public.public_area)),
 		.in_public.public_area = {
-			.object_type = cpu_to_be16(TPM_ALG_ECC),
-			.name_alg = cpu_to_be16(TPM_ALG_SHA256),
+			.object_type = cpu_to_be16(TCG_ALG_ECC),
+			.name_alg = cpu_to_be16(TCG_ALG_SHA256),
 			.object_attributes = cpu_to_be32(TPM2_OA_NULL_KEY),
 			.parameters = {
 				.symmetric = {
-					.algorithm = cpu_to_be16(TPM_ALG_AES),
+					.algorithm = cpu_to_be16(TCG_ALG_AES),
 					.key_bits = cpu_to_be16(AES_KEY_BITS),
-					.mode = cpu_to_be16(TPM_ALG_CFB),
+					.mode = cpu_to_be16(TCG_ALG_CFB),
 				},
-				.scheme = cpu_to_be16(TPM_ALG_NULL),
+				.scheme = cpu_to_be16(TCG_ALG_NULL),
 				.curve_id = cpu_to_be16(TPM2_ECC_NIST_P256),
-				.kdf = cpu_to_be16(TPM_ALG_NULL),
+				.kdf = cpu_to_be16(TCG_ALG_NULL),
 			},
 		},
 	};
