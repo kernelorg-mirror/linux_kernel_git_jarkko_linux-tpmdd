@@ -30,8 +30,6 @@
 #include <linux/tpm_buf.h>
 
 struct tpm_chip;
-struct trusted_key_payload;
-struct trusted_key_options;
 /* opaque structure, holds auth session parameters like the session key */
 struct tpm2_auth;
 

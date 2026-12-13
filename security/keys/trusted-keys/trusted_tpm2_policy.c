@@ -7,6 +7,7 @@
 #include <crypto/utils.h>
 #include <keys/trusted-type.h>
 #include <keys/trusted_tpm.h>
+#include <linux/overflow.h>
 #include <linux/tcg_hash.h>
 #include <linux/unaligned.h>
 
@@ -16,34 +17,53 @@
 #define TPM2_MAX_POLICY_PCR_BANKS	16
 #define TPM2_MAX_POLICY_PCR_SELECT	4
 
+static_assert(TPM_MAX_BLOB_SIZE <= U16_MAX);
+static_assert(TPM2_MAX_POLICY_COMMANDS <= U8_MAX);
+
 int tpm2_key_policy_code(void *context, size_t hdrlen, unsigned char tag,
 			 const void *value, size_t vlen)
 {
 	struct tpm2_key_context *ctx = context;
 	struct tpm2_policy *policy;
+	u32 code;
+	int ret;
+
+	ret = tpm2_key_der_u32(value, vlen, &code);
+	if (ret)
+		return ret;
 
 	policy = ctx->policy;
-	if (policy->count >= ARRAY_SIZE(policy->cmds))
+	if (!policy) {
+		policy = kzalloc_obj(*policy);
+		if (!policy)
+			return -ENOMEM;
+		ctx->policy = policy;
+	} else if (policy->count >= ARRAY_SIZE(policy->cmds)) {
 		return -E2BIG;
+	}
 
-	return tpm2_key_der_u32(value, vlen, &policy->cmds[policy->count].code);
+	policy->cmds[policy->count].code = code;
+	return 0;
 }
 
 int tpm2_key_policy_params(void *context, size_t hdrlen, unsigned char tag,
 			   const void *value, size_t vlen)
 {
 	struct tpm2_key_context *ctx = context;
+	struct tpm2_policy *policy = ctx->policy;
 	struct tpm2_policy_cmd *cmd;
-	struct tpm2_policy *policy;
+	size_t offset;
 
-	policy = ctx->policy;
-	/* The preceding commandCode action caps the number of entries. */
-	if (vlen > MAX_BLOB_SIZE)
+	if (!policy->count)
+		policy->params = value;
+	offset = (const u8 *)value - policy->params;
+	if (range_end_overflows_t(size_t, offset, vlen, TPM_MAX_BLOB_SIZE))
 		return -E2BIG;
-	cmd = &policy->cmds[policy->count];
-	cmd->params = value;
+
+	/* The preceding commandCode action caps the number of entries. */
+	cmd = &policy->cmds[policy->count++];
+	cmd->offset = offset;
 	cmd->len = vlen;
-	policy->count++;
 	return 0;
 }
 
@@ -54,11 +74,9 @@ int tpm2_key_auth_policy(void *context, size_t hdrlen,
 	return -EOPNOTSUPP;
 }
 
-static int tpm2_policy_parse_pcr(const struct tpm2_policy_cmd *cmd, u16 digest_size)
+static int tpm2_policy_parse_pcr(const u8 *params, size_t len, u16 digest_size)
 {
-	const u8 *params = cmd->params;
 	size_t offset = sizeof(u32);
-	size_t len = cmd->len;
 	u32 count;
 	u8 size;
 
@@ -87,7 +105,7 @@ static int tpm2_policy_step(struct tpm2_policy *policy, const struct tpm2_policy
 			    u8 *digest)
 {
 	__be32 code = cpu_to_be32(cmd->code);
-	const u8 *params = cmd->params;
+	const u8 *params = policy->params + cmd->offset;
 	u16 size = policy->digest_size;
 	u8 args[TPM2_MAX_DIGEST_SIZE];
 	u16 alg = policy->hash_alg;
@@ -97,7 +115,7 @@ static int tpm2_policy_step(struct tpm2_policy *policy, const struct tpm2_policy
 
 	switch (cmd->code) {
 	case TPM2_CC_POLICY_PCR:
-		rc = tpm2_policy_parse_pcr(cmd, size);
+		rc = tpm2_policy_parse_pcr(params, len, size);
 		if (rc)
 			return rc;
 		break;
@@ -187,6 +205,7 @@ int tpm2_policy_run(struct tpm_chip *chip, const struct tpm2_policy *policy, u32
 
 	for (i = 0; i < policy->count; i++) {
 		const struct tpm2_policy_cmd *cmd = &policy->cmds[i];
+		const u8 *params = policy->params + cmd->offset;
 		u16 len = cmd->len;
 
 		tpm_buf_reset(buf, TPM2_ST_NO_SESSIONS, cmd->code);
@@ -196,11 +215,11 @@ int tpm2_policy_run(struct tpm_chip *chip, const struct tpm2_policy *policy, u32
 
 			len -= size;
 			tpm_buf_append_u16(buf, size);
-			tpm_buf_append(buf, cmd->params + len, size);
+			tpm_buf_append(buf, params + len, size);
 		} else if (cmd->code == TPM2_CC_POLICY_COUNTER_TIMER) {
 			tpm_buf_append_u16(buf, len - 2 * sizeof(u16));
 		}
-		tpm_buf_append(buf, cmd->params, len);
+		tpm_buf_append(buf, params, len);
 		rc = tpm_transmit_cmd(chip, 0, "replaying TPMKey policy");
 		if (rc)
 			return rc;

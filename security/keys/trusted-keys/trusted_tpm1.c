@@ -46,17 +46,15 @@ enum {
 };
 
 #ifdef CONFIG_TRUSTED_KEYS_DEBUG
-static inline void dump_options(struct trusted_key_options *o)
+static inline void dump_options(const struct trusted_key_tpm *private)
 {
-	struct trusted_key_tpm *private = o->private;
-
 	if (!trusted_debug)
 		return;
 
-	pr_debug("sealing key type %d\n", o->keytype);
+	pr_debug("sealing key type %u\n", private->keytype);
 	pr_debug("sealing key handle %0X\n", private->keyhandle);
-	pr_debug("pcrlock %d\n", private->pcrlock);
-	pr_debug("pcrinfo %d\n", private->pcrinfo_len);
+	pr_debug("pcrlock %u\n", private->pcrlock);
+	pr_debug("pcrinfo %u\n", private->pcrinfo_len);
 	print_hex_dump_debug("pcrinfo ", DUMP_PREFIX_NONE,
 			     16, 1, private->pcrinfo, private->pcrinfo_len, 0);
 }
@@ -87,7 +85,7 @@ static inline void dump_tpm_buf(unsigned char *buf)
 	print_hex_dump_debug("", DUMP_PREFIX_NONE, 16, 1, buf, len, 0);
 }
 #else
-static inline void dump_options(struct trusted_key_options *o)
+static inline void dump_options(const struct trusted_key_tpm *private)
 {
 }
 
@@ -332,7 +330,7 @@ static int trusted_tpm_send(const char *desc)
  * Prevents a trusted key that is sealed to PCRs from being accessed.
  * This uses the tpm driver's extend function.
  */
-static int pcrlock(const int pcrnum)
+static int pcrlock(u32 pcrnum)
 {
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -625,15 +623,14 @@ out_put:
  * Have the TPM seal(encrypt) the symmetric key
  */
 static int key_seal(struct trusted_key_payload *p,
-		    struct trusted_key_options *o)
+		    const struct trusted_key_tpm *private)
 {
-	struct trusted_key_tpm *private = o->private;
 	int ret;
 
 	/* include migratable flag at end of sealed key */
 	p->key[p->key_len] = p->migratable;
 
-	ret = tpm_seal(o->keytype, private->keyhandle, private->keyauth,
+	ret = tpm_seal(private->keytype, private->keyhandle, private->keyauth,
 		       p->key, p->key_len + 1, p->blob, &p->blob_len,
 		       private->blobauth, private->pcrinfo, private->pcrinfo_len);
 	if (ret < 0)
@@ -646,9 +643,8 @@ static int key_seal(struct trusted_key_payload *p,
  * Have the TPM unseal(decrypt) the symmetric key
  */
 static int key_unseal(struct trusted_key_payload *p,
-		      struct trusted_key_options *o)
+		      const struct trusted_key_tpm *private)
 {
-	struct trusted_key_tpm *private = o->private;
 	int ret;
 
 	ret = tpm_unseal(private->keyhandle, private->keyauth, p->blob,
@@ -686,26 +682,23 @@ static const match_table_t key_tokens = {
 
 /* can have zero or more token= options */
 static int getoptions(char *c, struct trusted_key_payload *pay,
-		      struct trusted_key_options *opt, bool is_tpm2)
+		      struct trusted_key_tpm *private, bool is_tpm2)
 {
-	struct trusted_key_tpm *private = opt->private;
 	substring_t args[MAX_OPT_ARGS];
-	char *p = c;
+	char *p;
 	int token;
 	int res;
-	unsigned long handle;
-	unsigned long lock;
 	unsigned long token_mask = 0;
-	unsigned int digest_len;
-	int i;
+	size_t len;
 
 	private->hash = is_tpm2 ? HASH_ALGO_SHA256 : HASH_ALGO_SHA1;
-
-	if (!c)
-		return 0;
+	if (!is_tpm2) {
+		private->keytype = SRK_keytype;
+		private->keyhandle = SRKHANDLE;
+	}
 
 	while ((p = strsep(&c, " \t"))) {
-		if (*p == '\0' || *p == ' ' || *p == '\t')
+		if (!*p)
 			continue;
 		token = match_token(p, key_tokens, args);
 		if (test_and_set_bit(token, &token_mask))
@@ -713,27 +706,21 @@ static int getoptions(char *c, struct trusted_key_payload *pay,
 
 		switch (token) {
 		case Opt_pcrinfo:
-			private->pcrinfo_len = strlen(args[0].from) / 2;
-			if (private->pcrinfo_len > MAX_PCRINFO_SIZE)
+			len = strlen(args[0].from) / 2;
+			if (len > sizeof(private->pcrinfo) ||
+			    hex2bin(private->pcrinfo, args[0].from, len))
 				return -EINVAL;
-			res = hex2bin(private->pcrinfo, args[0].from,
-				      private->pcrinfo_len);
-			if (res < 0)
-				return -EINVAL;
+			private->pcrinfo_len = len;
 			break;
 		case Opt_keyhandle:
-			res = kstrtoul(args[0].from, 16, &handle);
-			if (res < 0)
+			if (kstrtou32(args[0].from, 16, &private->keyhandle))
 				return -EINVAL;
-			opt->keytype = SEAL_keytype;
-			private->keyhandle = handle;
+			private->keytype = SEAL_keytype;
 			break;
 		case Opt_keyauth:
-			if (strlen(args[0].from) != 2 * SHA1_DIGEST_SIZE)
-				return -EINVAL;
-			res = hex2bin(private->keyauth, args[0].from,
-				      SHA1_DIGEST_SIZE);
-			if (res < 0)
+			len = sizeof(private->keyauth);
+			if (strlen(args[0].from) != 2 * len ||
+			    hex2bin(private->keyauth, args[0].from, len))
 				return -EINVAL;
 			break;
 		case Opt_blobauth:
@@ -742,68 +729,54 @@ static int getoptions(char *c, struct trusted_key_payload *pay,
 			 * hex strings.  TPM 2.0 authorizations are simple
 			 * passwords (although it can take a hash as well)
 			 */
-			private->blobauth_len = strlen(args[0].from);
-
-			if (private->blobauth_len == 2 * TPM_DIGEST_SIZE &&
+			len = strlen(args[0].from);
+			if (len == 2 * TPM_DIGEST_SIZE &&
 			    !hex2bin(private->blobauth, args[0].from, TPM_DIGEST_SIZE)) {
 				private->blobauth_len = TPM_DIGEST_SIZE;
 				break;
 			}
 
-			if (!is_tpm2 ||
-			    private->blobauth_len > sizeof(private->blobauth))
+			if (!is_tpm2 || len > sizeof(private->blobauth))
 				return -EINVAL;
-
-			memcpy(private->blobauth, args[0].from,
-			       private->blobauth_len);
+			memcpy(private->blobauth, args[0].from, len);
+			private->blobauth_len = len;
 			break;
 
 		case Opt_migratable:
 			if (*args[0].from == '0')
-				pay->migratable = 0;
+				pay->migratable = false;
 			else if (*args[0].from != '1')
 				return -EINVAL;
 			break;
 		case Opt_pcrlock:
-			res = kstrtoul(args[0].from, 10, &lock);
-			if (res < 0)
+			if (kstrtou32(args[0].from, 10, &private->pcrlock))
 				return -EINVAL;
-			private->pcrlock = lock;
 			break;
 		case Opt_hash:
 			if (test_bit(Opt_policydigest, &token_mask))
 				return -EINVAL;
-			for (i = 0; i < HASH_ALGO__LAST; i++) {
-				if (!strcmp(args[0].from, hash_algo_name[i])) {
-					private->hash = i;
-					break;
-				}
-			}
-			if (i == HASH_ALGO__LAST)
-				return -EINVAL;
-			if (!is_tpm2 && i != HASH_ALGO_SHA1) {
+			res = match_string(hash_algo_name, HASH_ALGO__LAST, args[0].from);
+			if (res < 0)
+				return res;
+			if (!is_tpm2 && res != HASH_ALGO_SHA1) {
 				pr_info("TPM 1.x only supports SHA-1.\n");
 				return -EINVAL;
 			}
+			private->hash = res;
 			break;
 		case Opt_policydigest:
-			digest_len = hash_digest_size[private->hash];
-			if (!is_tpm2 ||
-			    strlen(args[0].from) != (2 * digest_len))
+			len = hash_digest_size[private->hash];
+			if (!is_tpm2 || len > sizeof(private->policydigest) ||
+			    strlen(args[0].from) != 2 * len ||
+			    hex2bin(private->policydigest, args[0].from, len))
 				return -EINVAL;
-			res = hex2bin(private->policydigest, args[0].from,
-				      digest_len);
-			if (res < 0)
-				return -EINVAL;
-			private->policydigest_len = digest_len;
+			private->policydigest_len = len;
 			break;
 		case Opt_policyhandle:
 			if (!is_tpm2)
 				return -EINVAL;
-			res = kstrtoul(args[0].from, 16, &handle);
-			if (res < 0)
+			if (kstrtou32(args[0].from, 16, &private->policyhandle))
 				return -EINVAL;
-			private->policyhandle = handle;
 			break;
 		default:
 			return -EINVAL;
@@ -812,116 +785,49 @@ static int getoptions(char *c, struct trusted_key_payload *pay,
 	return 0;
 }
 
-static struct trusted_key_options *trusted_options_alloc(bool is_tpm2)
+static int trusted_tpm_crypt(struct trusted_key_payload *p, char *datablob, bool seal)
 {
-	struct trusted_key_tpm *private;
-	struct trusted_key_options *options;
+	int tpm2 = tpm_is_tpm2(chip);
+	int ret;
 
-	options = kzalloc_obj(*options);
-	if (options) {
-		/* set any non-zero defaults */
-		options->keytype = SRK_keytype;
+	if (tpm2 < 0)
+		return tpm2;
 
-		private = kzalloc_obj(*private);
-		if (!private) {
-			kfree_sensitive(options);
-			options = NULL;
-		} else {
-			if (!is_tpm2)
-				private->keyhandle = SRKHANDLE;
-			options->private = private;
-		}
+	struct trusted_key_tpm *options __free(kfree_sensitive) = kzalloc_obj(*options);
+	if (!options)
+		return -ENOMEM;
+
+	ret = getoptions(datablob, p, options, tpm2);
+	if (ret)
+		return ret;
+	dump_options(options);
+
+	if (!tpm2 && !options->keyhandle)
+		return -EINVAL;
+
+	if (seal)
+		ret = tpm2 ? tpm2_seal_trusted(chip, p, options) : key_seal(p, options);
+	else
+		ret = tpm2 ? tpm2_unseal_trusted(chip, p, options) : key_unseal(p, options);
+	if (ret)
+		return ret;
+
+	if (options->pcrlock) {
+		ret = pcrlock(options->pcrlock);
+		if (ret < 0)
+			pr_info("pcrlock failed (%d)\n", ret);
 	}
-	return options;
+	return ret;
 }
 
 static int trusted_tpm_seal(struct trusted_key_payload *p, char *datablob)
 {
-	struct trusted_key_options *options __free(kfree_sensitive) = NULL;
-	struct trusted_key_tpm *private __free(kfree_sensitive) = NULL;
-	int ret = 0;
-	int tpm2;
-
-	tpm2 = tpm_is_tpm2(chip);
-	if (tpm2 < 0)
-		return tpm2;
-
-	options = trusted_options_alloc(tpm2);
-	if (!options)
-		return -ENOMEM;
-
-	private = options->private;
-
-	ret = getoptions(datablob, p, options, tpm2);
-	if (ret < 0)
-		return ret;
-	dump_options(options);
-
-	if (!private->keyhandle && !tpm2)
-		return -EINVAL;
-
-	if (tpm2)
-		ret = tpm2_seal_trusted(chip, p, options);
-	else
-		ret = key_seal(p, options);
-	if (ret < 0) {
-		pr_info("key_seal failed (%d)\n", ret);
-		return ret;
-	}
-
-	if (private->pcrlock) {
-		ret = pcrlock(private->pcrlock);
-		if (ret < 0) {
-			pr_info("pcrlock failed (%d)\n", ret);
-			return ret;
-		}
-	}
-
-	return ret;
+	return trusted_tpm_crypt(p, datablob, true);
 }
 
 static int trusted_tpm_unseal(struct trusted_key_payload *p, char *datablob)
 {
-	struct trusted_key_options *options __free(kfree_sensitive) = NULL;
-	struct trusted_key_tpm *private __free(kfree_sensitive) = NULL;
-	int ret = 0;
-	int tpm2;
-
-	tpm2 = tpm_is_tpm2(chip);
-	if (tpm2 < 0)
-		return tpm2;
-
-	options = trusted_options_alloc(tpm2);
-	if (!options)
-		return -ENOMEM;
-	private = options->private;
-
-	ret = getoptions(datablob, p, options, tpm2);
-	if (ret < 0)
-		return ret;
-	dump_options(options);
-
-	if (!private->keyhandle && !tpm2)
-		return -EINVAL;
-
-	if (tpm2)
-		ret = tpm2_unseal_trusted(chip, p, options);
-	else
-		ret = key_unseal(p, options);
-	if (ret < 0) {
-		pr_info("key_unseal failed (%d)\n", ret);
-		return ret;
-	}
-
-	if (private->pcrlock) {
-		ret = pcrlock(private->pcrlock);
-		if (ret < 0) {
-			pr_info("pcrlock failed (%d)\n", ret);
-			return ret;
-		}
-	}
-
-	return ret;
+	return trusted_tpm_crypt(p, datablob, false);
 }
 
 static int trusted_tpm_get_random(unsigned char *key, size_t key_len)
@@ -975,7 +881,8 @@ static void trusted_tpm_exit(void)
 }
 
 struct trusted_key_ops trusted_key_tpm_ops = {
-	.migratable = 1, /* migratable by default */
+	.migratable = true,
+	.max_blob_size = TPM_MAX_BLOB_SIZE,
 	.init = trusted_tpm_init,
 	.seal = trusted_tpm_seal,
 	.unseal = trusted_tpm_unseal,

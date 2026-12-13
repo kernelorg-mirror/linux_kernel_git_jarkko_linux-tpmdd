@@ -7,16 +7,18 @@
 #include <linux/errno.h>
 #include <linux/tpm.h>
 
-#define TPM2_MAX_POLICY_COMMANDS	8
+#define TPM2_MAX_POLICY_COMMANDS	24
 
 struct tpm2_policy_cmd {
 	u32 code;
+	u16 offset;
 	u16 len;
-	const u8 *params;
 };
 
 struct tpm2_policy {
-	unsigned int count;
+	/* Command offsets are relative to the first operand in the TPMKey. */
+	const u8 *params;
+	u8 count;
 	u16 hash_alg;
 	u16 digest_size;
 	u8 locality;

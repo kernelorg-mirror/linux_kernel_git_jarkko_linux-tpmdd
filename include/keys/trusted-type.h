@@ -24,31 +24,24 @@
 #else
 #define MAX_BLOB_SIZE                   512
 #endif
-#define MAX_PCRINFO_SIZE		64
-#define MAX_DIGEST_SIZE			64
 
 struct trusted_key_payload {
 	struct rcu_head rcu;
 	unsigned int key_len;
 	unsigned int blob_len;
-	unsigned char migratable;
-	unsigned char old_format;
-	unsigned char key[MAX_KEY_SIZE + 1];
-	unsigned char blob[MAX_BLOB_SIZE];
+	unsigned int blob_size;
+	bool migratable;
+	bool old_format;
 	bool has_policy;
-};
-
-struct trusted_key_options {
-	uint16_t keytype;
-	void *private;
+	unsigned char key[MAX_KEY_SIZE + 1];
+	unsigned char blob[] __counted_by(blob_size);
 };
 
 struct trusted_key_ops {
-	/*
-	 * flag to indicate if trusted key implementation supports migration
-	 * or not.
-	 */
-	unsigned char migratable;
+	bool migratable;
+
+	/* Optional: Maximum size of a loaded blob, MAX_BLOB_SIZE if zero. */
+	unsigned int max_blob_size;
 
 	/* Initialize key interface. */
 	int (*init)(void);
