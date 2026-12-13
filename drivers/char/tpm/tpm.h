@@ -22,6 +22,7 @@
 #include <linux/delay.h>
 #include <linux/hex.h>
 #include <linux/mutex.h>
+#include <linux/overflow.h>
 #include <linux/sched.h>
 #include <linux/platform_device.h>
 #include <linux/io.h>
@@ -70,6 +71,34 @@ static inline void tpm_buf_append_empty_auth(struct tpm_buf *buf, u32 handle)
 	tpm_buf_append_u16(buf, 0);		/* nonce len */
 	tpm_buf_append_u8(buf, 0);		/* attributes */
 	tpm_buf_append_u16(buf, 0);		/* hmac len */
+}
+
+/**
+ * tpm_buf_read() - Read from a TPM buffer
+ * @buf:	&tpm_buf instance
+ * @offset:	offset within the buffer
+ * @count:	the number of bytes to read
+ * @output:	the output buffer
+ *
+ * Return: true on success, and @offset is advanced by @count bytes, or false
+ * if the read would cross the end of the buffer.
+ */
+static inline bool __must_check tpm_buf_read(const struct tpm_buf *buf,
+					     off_t *offset, size_t count,
+					     void *output)
+{
+	if (range_end_overflows_t(size_t, *offset, count, buf->length))
+		return false;
+
+	memcpy(output, &buf->data[*offset], count);
+	*offset += count;
+	return true;
+}
+
+static inline bool __must_check tpm_buf_read_u8(const struct tpm_buf *buf,
+						off_t *offset, u8 *value)
+{
+	return tpm_buf_read(buf, offset, sizeof(*value), value);
 }
 
 int tpm1_pm_suspend(struct tpm_chip *chip, u32 tpm_suspend_pcr);
