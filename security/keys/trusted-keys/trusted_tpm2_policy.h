@@ -27,6 +27,7 @@ struct tpm2_policy {
 	u8 locality;
 	bool auth_value;
 	struct tpm2_policy_cmd cmds[TPM2_MAX_POLICY_COMMANDS];
+	struct tpm2_policy_signer *signer;
 };
 
 struct tpm2_key_blob {
@@ -70,5 +71,6 @@ static inline int tpm2_key_der_u32(const u8 *v, size_t vlen, u32 *out)
 
 int tpm2_policy_verify(const struct tpm2_key_context *ctx);
 int tpm2_policy_run(struct tpm_chip *chip, const struct tpm2_policy *policy, u32 handle);
+void tpm2_policy_free(struct tpm2_policy *policy);
 
 #endif /* TRUSTED_TPM2_POLICY_H */
