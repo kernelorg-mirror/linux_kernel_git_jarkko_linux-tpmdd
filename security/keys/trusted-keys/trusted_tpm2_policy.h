@@ -19,6 +19,9 @@ struct tpm2_policy {
 	/* Command offsets are relative to the first operand in the TPMKey. */
 	const u8 *params;
 	u8 count;
+	u8 nr_paths;
+	/* Exclusive command boundaries: main policy, then authPolicy paths. */
+	u8 end[TPM2_MAX_POLICY_COMMANDS];
 	u16 hash_alg;
 	u16 digest_size;
 	u8 locality;
