@@ -510,7 +510,7 @@ out_session:
 	return tpm_ret_to_err(rc);
 }
 
-DEFINE_FREE(tpm2_key_context, struct tpm2_key_context, kfree(_T.policy))
+DEFINE_FREE(tpm2_key_context, struct tpm2_key_context, tpm2_policy_free(_T.policy))
 
 /**
  * tpm2_unseal_trusted() - unseal the payload of a trusted key
