@@ -225,7 +225,8 @@ int tpm2_seal_trusted(struct tpm_chip *chip,
 	if (hash < 0)
 		return hash;
 
-	if (!private->keyhandle)
+	if (!private->keyhandle ||
+	    private->blobauth_len > hash_digest_size[private->hash])
 		return -EINVAL;
 
 	rc = tpm_try_get_ops(chip);

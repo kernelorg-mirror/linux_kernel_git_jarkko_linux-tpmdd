@@ -744,26 +744,18 @@ static int getoptions(char *c, struct trusted_key_payload *pay,
 			 */
 			private->blobauth_len = strlen(args[0].from);
 
-			if (private->blobauth_len == 2 * TPM_DIGEST_SIZE) {
-				res = hex2bin(private->blobauth, args[0].from,
-					      TPM_DIGEST_SIZE);
-				if (res < 0)
-					return -EINVAL;
-
+			if (private->blobauth_len == 2 * TPM_DIGEST_SIZE &&
+			    !hex2bin(private->blobauth, args[0].from, TPM_DIGEST_SIZE)) {
 				private->blobauth_len = TPM_DIGEST_SIZE;
 				break;
 			}
 
-			if (is_tpm2 &&
-			    private->blobauth_len <=
-			    sizeof(private->blobauth)) {
-				memcpy(private->blobauth, args[0].from,
-				       private->blobauth_len);
-				break;
-			}
+			if (!is_tpm2 ||
+			    private->blobauth_len > sizeof(private->blobauth))
+				return -EINVAL;
 
-			return -EINVAL;
-
+			memcpy(private->blobauth, args[0].from,
+			       private->blobauth_len);
 			break;
 
 		case Opt_migratable:
