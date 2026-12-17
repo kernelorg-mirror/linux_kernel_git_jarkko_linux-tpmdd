@@ -448,11 +448,8 @@ struct tpm2_context {
  */
 #define TPM2_MAX_NAME_SIZE	(TPM2_MAX_DIGEST_SIZE + 2)
 
-/*
- * Fixed define for the size of a name.  This is actually HASHALG size
- * plus 2, so 32 for SHA256
- */
-#define TPM2_NULL_NAME_SIZE	34
+/* Name of the H-2 storage primary: SHA-256 algorithm ID and digest. */
+#define TPM2_H2_NAME_SIZE	34
 
 /*
  * The maximum number of PCR banks.

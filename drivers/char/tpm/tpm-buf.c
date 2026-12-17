@@ -113,6 +113,37 @@ u16 tpm_buf_length(struct tpm_buf *buf)
 EXPORT_SYMBOL_GPL(tpm_buf_length);
 
 /**
+ * tpm_buf_reserve() - Reserve command space to fill before transmission
+ * @buf:	An initialized TPM buffer
+ * @len:	Number of bytes to reserve
+ *
+ * Return: The reserved space, or NULL if the buffer is invalid or too small.
+ */
+u8 *tpm_buf_reserve(struct tpm_buf *buf, size_t len)
+{
+	u8 *data;
+
+	if (buf->flags & TPM_BUF_INVALID)
+		return NULL;
+
+	if (range_overflows_t(size_t, buf->length, len, buf->capacity)) {
+		WARN(1, "tpm_buf: write overflow\n");
+		buf->flags |= TPM_BUF_INVALID;
+		return NULL;
+	}
+
+	data = &buf->data[buf->length];
+	buf->length += len;
+
+	if (buf->flags & TPM_BUF_TPM2B)
+		((__be16 *)buf->data)[0] = cpu_to_be16(buf->length - 2);
+	else
+		((struct tpm_header *)buf->data)->length = cpu_to_be32(buf->length);
+
+	return data;
+}
+
+/**
  * tpm_buf_append() - Append data to an initialized buffer
  * @buf:	A &tpm_buf
  * @new_data:	A data blob
@@ -120,24 +151,11 @@ EXPORT_SYMBOL_GPL(tpm_buf_length);
  */
 void tpm_buf_append(struct tpm_buf *buf, const u8 *new_data, u16 new_length)
 {
-	u32 total_length = (u32)buf->length + (u32)new_length;
+	u8 *data;
 
-	if (buf->flags & TPM_BUF_INVALID)
-		return;
-
-	if (total_length > (u32)buf->capacity) {
-		WARN(1, "tpm_buf: write overflow\n");
-		buf->flags |= TPM_BUF_INVALID;
-		return;
-	}
-
-	memcpy(&buf->data[buf->length], new_data, new_length);
-	buf->length += new_length;
-
-	if (buf->flags & TPM_BUF_TPM2B)
-		((__be16 *)buf->data)[0] = cpu_to_be16(buf->length - 2);
-	else
-		((struct tpm_header *)buf->data)->length = cpu_to_be32(buf->length);
+	data = tpm_buf_reserve(buf, new_length);
+	if (data)
+		memcpy(data, new_data, new_length);
 }
 EXPORT_SYMBOL_GPL(tpm_buf_append);
 

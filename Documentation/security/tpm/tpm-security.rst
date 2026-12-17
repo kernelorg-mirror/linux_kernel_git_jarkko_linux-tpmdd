@@ -76,37 +76,29 @@ encryption to prevent the loss of secret information.
 Establishing Initial Trust with the TPM
 ---------------------------------------
 
-In order to provide security from the beginning, an initial shared or
-asymmetric secret must be established which must also be unknown to
-the attacker.  The most obvious avenues for this are the endorsement
-and storage seeds, which can be used to derive asymmetric keys.
-However, using these keys is difficult because the only way to pass
-them into the kernel would be on the command line, which requires
-extensive support in the boot system, and there's no guarantee that
-either hierarchy would not have some type of authorization.
+With ``CONFIG_TCG_TPM2_HMAC=y``, bus protection is off by default. To
+restore the previous behavior, boot with ``tpm.integrity_hierarchy=null``.
+The kernel derives a P-256 salting primary from the NULL seed. This
+hierarchy cannot have an authorization and its seed changes on TPM reset.
+A reset therefore invalidates the saved primary and changes its Name.
 
-The mechanism chosen for the Linux Kernel is to derive the primary
-elliptic curve key from the null seed using the standard storage seed
-parameters.  The null seed has two advantages: firstly the hierarchy
-physically cannot have an authorization, so we are always able to use
-it and secondly, the null seed changes across TPM resets, meaning if
-we establish trust on the null seed at start of day, all sessions
-salted with the derived key will fail if the TPM is reset and the seed
-changes.
+The other choices are ``owner``, ``endorsement`` and ``platform``. These
+hierarchies retain their seeds across a reset, so the kernel cannot use a
+change of Name to detect a reset. Select one only if it is enabled and
+has empty authorization. A failed authorization can count towards TPM
+lockout. If the primary cannot be created, TPM initialization fails rather
+than falling back to another hierarchy or disabling protection.
 
-Obviously using the null seed without any other prior shared secrets,
-we have to create and read the initial public key which could, of
-course, be intercepted and substituted by the bus interposer.
-However, the TPM has a key certification mechanism (using the EK
-endorsement certificate, creating an attestation identity key and
-certifying the null seed primary with that key) which is too complex
-to run within the kernel, so we keep a copy of the null primary key
-name, which is what is exported via sysfs so user-space can run the
-full certification when it boots.  The definitive guarantee here is
-that if the null primary key certifies correctly, you know all your
-TPM transactions since start of day were secure and if it doesn't, you
-know there's an interposer on your system (and that any secret used
-during boot may have been leaked).
+The primary uses the H-2 storage template with its Name algorithm set by
+``tpm.integrity_hash`` (``sha256`` by default). This also selects the hash
+for deriving the salt and for HMAC sessions. It does not change the
+storage parent of a trusted key.
+
+The initial TPM2_CreatePrimary is not protected. An interposer could
+substitute a different public key. Userspace can certify the primary and
+compare its Name with ``/sys/class/tpm/tpm0/integrity_name``. For the
+NULL hierarchy, ``null_name`` exposes the same value. Neither file is
+present when protection is off.
 
 Stacking Trust
 --------------
@@ -133,28 +125,25 @@ used to check the integrity of requests and responses and decrypt and
 encrypt flags may be used to shield parameters and responses.  The
 HMAC and encryption keys are usually derived from the shared
 authorization secret, but for a lot of kernel operations that is well
-known (and usually empty).  Thus, every HMAC session used by the
-kernel must be created using the null primary key as the salt key
-which thus provides a cryptographic input into the session key
-derivation.  Thus, the kernel creates the null primary key once (as a
-volatile TPM handle) and keeps it around in a saved context stored in
-tpm_chip for every in-kernel use of the TPM.  Currently, because of a
-lack of de-gapping in the in-kernel resource manager, the session must
-be created and destroyed for each operation, but, in future, a single
-session may also be reused for the in-kernel HMAC, encryption and
-decryption sessions.
+known (and usually empty). When bus protection is enabled, the kernel
+uses the selected primary to salt sessions. It saves the primary's context
+and loads it when starting a session. If the context has lost integrity,
+the kernel recreates the primary and checks its Name against the one
+recorded at initialization before using it again.
 
 Protection Types
 ----------------
 
-For every in-kernel operation we use null primary salted HMAC to
-protect the integrity.  Additionally, we use parameter encryption to
-protect key sealing and parameter decryption to protect key unsealing
-and random number generation.
+When enabled, salted HMAC sessions protect PCR extensions unless
+``tpm.disable_pcr_integrity=1`` is set. Parameter encryption protects the
+input to key sealing and the output of key unsealing and random number
+generation.
 
 Null Primary Key Certification in Userspace
 ===========================================
 
+This example assumes ``tpm.integrity_hierarchy=null`` and the default
+SHA-256 Name algorithm.
 Every TPM comes shipped with a couple of X.509 certificates for the
 primary endorsement key.  This document assumes that the Elliptic
 Curve version of the certificate exists at 01C00002, but will work

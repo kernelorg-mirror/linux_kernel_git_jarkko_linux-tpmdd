@@ -225,6 +225,7 @@ static void tpm_dev_release(struct device *dev)
 	kfree(chip->work_space.context_buf);
 	kfree(chip->work_space.session_buf);
 	kfree_sensitive(chip->auth);
+	kfree(chip->salt_key);
 	kfree(chip);
 }
 
@@ -374,7 +375,11 @@ static int tpm_add_char_device(struct tpm_chip *chip)
 		return rc;
 	}
 
-	if (chip->flags & TPM_CHIP_FLAG_TPM2 && !tpm_is_firmware_upgrade(chip)) {
+	/* Leave only the raw device available for firmware updates. */
+	if (tpm_is_firmware_upgrade(chip))
+		return 0;
+
+	if (chip->flags & TPM_CHIP_FLAG_TPM2) {
 		rc = tpm_devs_add(chip);
 		if (rc)
 			goto err_del_cdev;

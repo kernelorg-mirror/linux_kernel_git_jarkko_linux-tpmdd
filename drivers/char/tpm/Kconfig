@@ -35,12 +35,10 @@ config TCG_TPM2_HMAC
 	select CRYPTO_ECDH
 	select CRYPTO_LIB_AESCFB
 	help
-	  Setting this causes us to deploy a scheme which uses request
-	  and response HMACs in addition to encryption for
-	  communicating with the TPM to prevent or detect bus snooping
-	  and interposer attacks (see tpm-security.rst).  Saying Y
-	  here adds some encryption overhead to all kernel to TPM
-	  transactions.
+	  Build support for HMAC authentication and parameter encryption
+	  on the TPM bus. Protection is off by default. To enable it, set
+	  tpm.integrity_hierarchy=null, owner, endorsement or platform.
+	  See Documentation/security/tpm/tpm-security.rst.
 
 config HW_RANDOM_TPM
 	bool "TPM HW Random Number Generator support"
