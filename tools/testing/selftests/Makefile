@@ -145,6 +145,7 @@ TARGETS += timers
 endif
 TARGETS += tmpfs
 TARGETS += tpm2
+TARGETS += trusted-keys
 TARGETS += tty
 TARGETS += ublk
 TARGETS += uevent
