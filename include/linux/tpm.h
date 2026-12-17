@@ -156,16 +156,7 @@ struct tpm_chip {
 	/* active locality */
 	int locality;
 
-#ifdef CONFIG_TCG_TPM2_HMAC
-	/* details for communication security via sessions */
-
-	/* saved context for NULL seed */
-	u8 null_key_context[TPM2_MAX_CONTEXT_SIZE];
-	 /* name of NULL seed */
-	u8 null_key_name[TPM2_NULL_NAME_SIZE];
-	u8 null_ec_key_x[EC_PT_SZ];
-	u8 null_ec_key_y[EC_PT_SZ];
-#endif
+	struct tpm2_salt_key *salt_key;
 	struct tpm2_auth *auth;
 };
 
@@ -294,6 +285,11 @@ static inline struct tpm_chip *tpm_default_chip(void)
 	return NULL;
 }
 #endif
+
+static inline bool tpm2_integrity_enabled(const struct tpm_chip *chip)
+{
+	return IS_ENABLED(CONFIG_TCG_TPM2_HMAC) && chip->salt_key;
+}
 
 static inline struct tpm2_auth *tpm2_chip_auth(struct tpm_chip *chip)
 {

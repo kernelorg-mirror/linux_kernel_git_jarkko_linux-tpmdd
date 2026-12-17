@@ -7744,6 +7744,21 @@ Kernel parameters
 			causing a major performance hit, and the space where
 			machines are deployed is by other means guarded.
 
+	tpm.integrity_hash= [HW,TPM]
+			With CONFIG_TCG_TPM2_HMAC, select the Name algorithm
+			of the salting primary and the HMAC session hash.
+			Format: sha1 | sha256 (default) | sha384 | sha512
+			This does not enable bus protection by itself.
+
+	tpm.integrity_hierarchy= [HW,TPM]
+			With CONFIG_TCG_TPM2_HMAC, select the hierarchy for
+			the primary used to salt kernel TPM sessions.
+			Format: off (default) | null | owner | endorsement |
+			        platform
+			Use null for the previous bus protection behavior.
+			Other hierarchies require empty authorization and
+			do not detect a TPM reset through a change of seed.
+			Failure to create the primary fails TPM initialization.
 	tpm_crb_ffa.busy_timeout_ms= [ARM64,TPM]
 			Maximum time in milliseconds to retry sending a message
 			to the TPM service before giving up. This parameter controls

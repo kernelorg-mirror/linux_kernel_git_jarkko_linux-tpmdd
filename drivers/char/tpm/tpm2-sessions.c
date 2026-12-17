@@ -3,64 +3,7 @@
  * Copyright (C) 2018 James.Bottomley@HansenPartnership.com
  * Copyright (C) 2026 Opinsys Oy
  *
- * Cryptographic helper routines for handling TPM2 sessions for
- * authorization HMAC and request response encryption.
- *
- * The idea is to ensure that every TPM command is HMAC protected by a
- * session, meaning in-flight tampering would be detected and in
- * addition all sensitive inputs and responses should be encrypted.
- *
- * The basic way this works is to use a TPM feature called salted
- * sessions where a random secret used in session construction is
- * encrypted to the public part of a known TPM key.  The problem is we
- * have no known keys, so initially a primary Elliptic Curve key is
- * derived from the NULL seed (we use EC because most TPMs generate
- * these keys much faster than RSA ones).  The curve used is NIST_P256
- * because that's now mandated to be present in 'TCG TPM v2.0
- * Provisioning Guidance'
- *
- * Threat problems: the initial TPM2_CreatePrimary is not (and cannot
- * be) session protected, so a clever Man in the Middle could return a
- * public key they control to this command and from there intercept
- * and decode all subsequent session based transactions.  The kernel
- * cannot mitigate this threat but, after boot, userspace can get
- * proof this has not happened by asking the TPM to certify the NULL
- * key.  This certification would chain back to the TPM Endorsement
- * Certificate and prove the NULL seed primary had not been tampered
- * with and thus all sessions must have been cryptographically secure.
- * To assist with this, the initial NULL seed public key name is made
- * available in a sysfs file.
- *
- * Use of these functions:
- *
- * The design is all the crypto, hash and hmac gunk is confined in this
- * file and never needs to be seen even by the kernel internal user.  To
- * the user there's an init function tpm2_sessions_init() that needs to
- * be called once per TPM which generates the NULL seed primary key.
- *
- * These are the usage functions:
- *
- * tpm2_end_auth_session() kills the session and frees the resources.
- *	Under normal operation this function is done by
- *	tpm_buf_check_hmac_response(), so this is only to be used on
- *	error legs where the latter is not executed.
- * tpm_buf_append_name() to add a handle to the buffer.  This must be
- *	used in place of the usual tpm_buf_append_u32() for adding
- *	handles because handles have to be processed specially when
- *	calculating the HMAC.  In particular, for NV, volatile and
- *	permanent objects you now need to provide the name.
- * tpm_buf_append_hmac_session() which appends the hmac session to the
- *	buf in the same way tpm_buf_append_auth does().
- * tpm_buf_fill_hmac_session() This calculates the correct hash and
- *	places it in the buffer.  It must be called after the complete
- *	command buffer is finalized so it can fill in the correct HMAC
- *	based on the parameters.
- * tpm_buf_check_hmac_response() which checks the session response in
- *	the buffer and calculates what it should be.  If there's a
- *	mismatch it will log a warning and return an error.  If
- *	tpm_buf_append_hmac_session() did not specify
- *	TPM_SA_CONTINUE_SESSION then the session will be closed (if it
- *	hasn't been consumed) and the auth structure freed.
+ * Cryptographic helper routines for TCG TPM 2.0 integrity sessions.
  */
 
 #include "tpm.h"
@@ -70,6 +13,7 @@
 #include <linux/unaligned.h>
 #include <crypto/kpp.h>
 #include <crypto/ecdh.h>
+#include <crypto/hash_info.h>
 #include <crypto/utils.h>
 
 /* maximum number of names the TPM must remember for authorization */
@@ -118,7 +62,7 @@ struct tpm2_auth {
 #ifdef CONFIG_TCG_TPM2_HMAC
 	/* Reuse the salt storage for the key and IV after session setup. */
 	union {
-		u8 salt[EC_PT_SZ];
+		u8 salt[TPM2_MAX_DIGEST_SIZE];
 		u8 scratch[AES_KEY_BYTES + AES_BLOCK_SIZE];
 	};
 	struct aes_enckey aes_key;
@@ -248,7 +192,7 @@ void tpm_buf_append_hmac_session(struct tpm_chip *chip, u8 attributes,
 	u16 key_len;
 	u32 len;
 
-	if (!IS_ENABLED(CONFIG_TCG_TPM2_HMAC) && !tpm2_chip_auth(chip)) {
+	if (!tpm2_integrity_enabled(chip) && !tpm2_chip_auth(chip)) {
 		tpm_buf_append_auth(chip, passphrase, passphrase_len);
 		return;
 	}
@@ -300,11 +244,20 @@ void tpm_buf_append_hmac_session(struct tpm_chip *chip, u8 attributes,
 	tpm_buf_append_u8(buf, auth->attrs);
 	/* Reserve space for the HMAC. */
 	tpm_buf_append_u16(buf, auth->digest_size);
-	tpm_buf_append(buf, auth->our_nonce, auth->digest_size);
+	tpm_buf_reserve(buf, auth->digest_size);
 }
 EXPORT_SYMBOL_GPL(tpm_buf_append_hmac_session);
 
 #ifdef CONFIG_TCG_TPM2_HMAC
+static char *integrity_hierarchy = "off";
+module_param(integrity_hierarchy, charp, 0444);
+MODULE_PARM_DESC(integrity_hierarchy,
+		 "TPM2 salting hierarchy: off (default), null, owner, endorsement or platform");
+
+static char *integrity_hash = "sha256";
+module_param(integrity_hash, charp, 0444);
+MODULE_PARM_DESC(integrity_hash,
+		 "TPM2 primary and session hash: sha1, sha256 (default), sha384 or sha512");
 
 /* Both contexts are session nonces. The requested length is in bytes. */
 static void tpm2_kdfa(const struct tpm2_auth *auth, const u8 *key, u32 key_len,
@@ -342,34 +295,20 @@ static void tpm2_derive_cfb_key_iv(struct tpm2_auth *auth, const u8 *newer,
 		  newer, older, sizeof(auth->scratch), auth->scratch);
 }
 
-/*
- * Somewhat of a bastardization of the real KDFe.  We're assuming
- * we're working with known point sizes for the input parameters and
- * the hash algorithm is fixed at sha256.  Because we know that the
- * point size is 32 bytes like the hash size, there's no need to loop
- * in this KDF.
- */
-static void tpm2_KDFe(u8 z[EC_PT_SZ], const char *str, u8 *pt_u, u8 *pt_v,
-		      u8 *out)
+/* KDFe produces one digest using the salting key's Name algorithm. */
+static void tpm2_kdfe(const struct tpm2_salt_key *key, const u8 *x, u8 *salt)
 {
-	struct sha256_ctx sctx;
-	/*
-	 * this should be an iterative counter, but because we know
-	 *  we're only taking 32 bytes for the point using a sha256
-	 *  hash which is also 32 bytes, there's only one loop
-	 */
-	__be32 c = cpu_to_be32(1);
+	const __be32 counter = cpu_to_be32(1);
+	u16 alg = key->hash_alg;
+	union tcg_hash_ctx ctx;
 
-	sha256_init(&sctx);
-	/* counter (BE) */
-	sha256_update(&sctx, (u8 *)&c, sizeof(c));
-	/* secret value */
-	sha256_update(&sctx, z, EC_PT_SZ);
-	/* string including trailing zero */
-	sha256_update(&sctx, str, strlen(str)+1);
-	sha256_update(&sctx, pt_u, EC_PT_SZ);
-	sha256_update(&sctx, pt_v, EC_PT_SZ);
-	sha256_final(&sctx, out);
+	tcg_hash_init(alg, &ctx);
+	tcg_hash_update(alg, &ctx, &counter, sizeof(counter));
+	tcg_hash_update(alg, &ctx, salt, EC_PT_SZ);
+	tcg_hash_update(alg, &ctx, "SECRET", sizeof("SECRET"));
+	tcg_hash_update(alg, &ctx, x, EC_PT_SZ);
+	tcg_hash_update(alg, &ctx, key->x, EC_PT_SZ);
+	tcg_hash_final(alg, &ctx, salt);
 }
 
 static int tpm_buf_append_salt(struct tpm_buf *buf, struct tpm_chip *chip,
@@ -379,25 +318,19 @@ static int tpm_buf_append_salt(struct tpm_buf *buf, struct tpm_chip *chip,
 	struct kpp_request *req;
 	DECLARE_CRYPTO_WAIT(wait);
 	struct scatterlist s[2], d[1];
-	struct ecdh p = {0};
+	struct ecdh p = {};
 	u8 encoded_key[EC_PT_SZ], *x, *y;
 	unsigned int buf_len;
 	int rc;
 
-	/* secret is two sized points */
-	tpm_buf_append_u16(buf, (EC_PT_SZ + 2)*2);
-	/*
-	 * we cheat here and append uninitialized data to form
-	 * the points.  All we care about is getting the two
-	 * co-ordinate pointers, which will be used to overwrite
-	 * the uninitialized data
-	 */
+	/* Generate the ephemeral public point directly in the command. */
+	tpm_buf_append_u16(buf, 2 * (sizeof(u16) + EC_PT_SZ));
 	tpm_buf_append_u16(buf, EC_PT_SZ);
-	x = &buf->data[tpm_buf_length(buf)];
-	tpm_buf_append(buf, encoded_key, EC_PT_SZ);
+	x = tpm_buf_reserve(buf, EC_PT_SZ);
 	tpm_buf_append_u16(buf, EC_PT_SZ);
-	y = &buf->data[tpm_buf_length(buf)];
-	tpm_buf_append(buf, encoded_key, EC_PT_SZ);
+	y = tpm_buf_reserve(buf, EC_PT_SZ);
+	if (!x || !y)
+		return -E2BIG;
 	sg_init_table(s, 2);
 	sg_set_buf(&s[0], x, EC_PT_SZ);
 	sg_set_buf(&s[1], y, EC_PT_SZ);
@@ -410,61 +343,45 @@ static int tpm_buf_append_salt(struct tpm_buf *buf, struct tpm_chip *chip,
 
 	buf_len = crypto_ecdh_key_len(&p);
 	if (sizeof(encoded_key) < buf_len) {
-		dev_err(&chip->dev, "salt buffer too small needs %d\n",
-			buf_len);
+		dev_err(&chip->dev, "ECDH key needs %u bytes\n", buf_len);
 		rc = -EINVAL;
-		goto err_free_kpp;
+		goto out_free_kpp;
 	}
-	crypto_ecdh_encode_key(encoded_key, buf_len, &p);
-	/* this generates a random private key */
+	rc = crypto_ecdh_encode_key(encoded_key, buf_len, &p);
+	if (rc)
+		goto out_free_kpp;
+
+	/* An empty private key requests a random one. */
 	rc = crypto_kpp_set_secret(kpp, encoded_key, buf_len);
 	if (rc)
-		goto err_free_kpp;
+		goto out_free_kpp;
 
-	/* salt is now the public point of this private key */
 	req = kpp_request_alloc(kpp, GFP_KERNEL);
 	if (!req) {
 		rc = -ENOMEM;
-		goto err_free_kpp;
+		goto out_free_kpp;
 	}
 	kpp_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
 				 crypto_req_done, &wait);
 	kpp_request_set_input(req, NULL, 0);
-	kpp_request_set_output(req, s, EC_PT_SZ*2);
+	kpp_request_set_output(req, s, 2 * EC_PT_SZ);
 	rc = crypto_wait_req(crypto_kpp_generate_public_key(req), &wait);
 	if (rc)
-		goto err_free_req;
-	/*
-	 * we're not done: now we have to compute the shared secret
-	 * which is our private key multiplied by the tpm_key public
-	 * point, we actually only take the x point and discard the y
-	 * point and feed it through KDFe to get the final secret salt
-	 */
-	sg_set_buf(&s[0], chip->null_ec_key_x, EC_PT_SZ);
-	sg_set_buf(&s[1], chip->null_ec_key_y, EC_PT_SZ);
-	kpp_request_set_input(req, s, EC_PT_SZ*2);
+		goto out_free_req;
+
+	/* KDFe uses only the x coordinate of the shared point. */
+	sg_set_buf(&s[0], chip->salt_key->x, EC_PT_SZ);
+	sg_set_buf(&s[1], chip->salt_key->y, EC_PT_SZ);
+	kpp_request_set_input(req, s, 2 * EC_PT_SZ);
 	sg_init_one(d, auth->salt, EC_PT_SZ);
 	kpp_request_set_output(req, d, EC_PT_SZ);
 	rc = crypto_wait_req(crypto_kpp_compute_shared_secret(req), &wait);
-	if (rc)
-		goto err_free_req;
+	if (!rc)
+		tpm2_kdfe(chip->salt_key, x, auth->salt);
 
-	/*
-	 * pass the shared secret through KDFe for salt. Note salt
-	 * area is used both for input shared secret and output salt.
-	 * This works because KDFe fully consumes the secret before it
-	 * writes the salt
-	 */
-	tpm2_KDFe(auth->salt, "SECRET", x, chip->null_ec_key_x, auth->salt);
-
+out_free_req:
 	kpp_request_free(req);
-	crypto_free_kpp(kpp);
-	return 0;
-
-err_free_req:
-	kpp_request_free(req);
-
-err_free_kpp:
+out_free_kpp:
 	crypto_free_kpp(kpp);
 	return rc;
 }
@@ -768,87 +685,61 @@ static int tpm2_parse_start_auth_session(struct tpm2_auth *auth,
 		return -EINVAL;
 	memcpy(auth->tpm_nonce, &buf->data[offset], val);
 	/* now compute the session key from the nonces */
-	tpm2_kdfa(auth, auth->salt, sizeof(auth->salt), "ATH",
+	tpm2_kdfa(auth, auth->salt, auth->digest_size, "ATH",
 		  auth->tpm_nonce, auth->our_nonce, auth->digest_size, auth->session_value);
 
 	return 0;
 }
 
-static int tpm2_load_null(struct tpm_chip *chip, u32 *null_key)
+static int tpm2_load_salt_key(struct tpm_chip *chip, u32 *handle)
 {
-	unsigned int offset = 0; /* dummy offset for null seed context */
-	u8 name[SHA256_DIGEST_SIZE + 2];
-	u32 tmp_null_key;
+	struct tpm2_salt_key *key = chip->salt_key;
+	unsigned int offset = 0;
 	int rc;
 
-	rc = tpm2_load_context(chip, chip->null_key_context, &offset,
-			       &tmp_null_key);
-	if (rc != -EINVAL) {
-		if (!rc)
-			*null_key = tmp_null_key;
-		goto err;
-	}
-
-	/* Try to re-create null key, given the integrity failure: */
-	rc = tpm2_create_primary(chip, TPM2_RH_NULL, &tmp_null_key, name);
-	if (rc)
-		goto err;
-
-	/* Return null key if the name has not been changed: */
-	if (!memcmp(name, chip->null_key_name, sizeof(name))) {
-		*null_key = tmp_null_key;
+	rc = tpm2_load_context(chip, key->context, &offset, handle);
+	/* Recreate a lost context only if the original Name still matches. */
+	if (rc == -EINVAL)
+		rc = tpm2_create_salt_key(chip, key, handle);
+	if (!rc)
 		return 0;
-	}
 
-	/* Deduce from the name change TPM interference: */
-	dev_err(&chip->dev, "null key integrity check failed\n");
-	tpm2_flush_context(chip, tmp_null_key);
-	rc = -ENODEV;
-
-err:
-	if (rc) {
-		chip->flags |= TPM_CHIP_FLAG_DISABLE;
-		rc = -ENODEV;
-	}
-	return rc;
+	chip->flags |= TPM_CHIP_FLAG_DISABLE;
+	return -ENODEV;
 }
 
 /**
- * tpm2_start_auth_session() - Create an a HMAC authentication session
- * @chip:	A TPM chip
+ * tpm2_start_auth_session() - Start or reuse a salted HMAC session
+ * @chip: TPM chip
  *
- * Loads the ephemeral key (null seed), and starts an HMAC authenticated
- * session. The null seed is flushed before the return.
- *
- * Returns zero on success, or a POSIX error code.
+ * Return: 0 on success or if bus protection is disabled, otherwise a
+ *         negative error code.
  */
 int tpm2_start_auth_session(struct tpm_chip *chip)
 {
 	struct tpm_buf *buf = tpm_chip_buf(chip);
-	u32 null_key;
+	u32 salt_handle;
 	int rc;
 
-	if (chip->auth) {
-		dev_dbg_once(&chip->dev, "auth session is active\n");
+	if (!tpm2_integrity_enabled(chip) || chip->auth)
 		return 0;
-	}
 
 	struct tpm2_auth *auth __free(kfree_sensitive) = kzalloc_obj(*auth);
 	if (!auth)
 		return -ENOMEM;
 
-	rc = tpm2_load_null(chip, &null_key);
+	rc = tpm2_load_salt_key(chip, &salt_handle);
 	if (rc)
 		return rc;
 
 	auth->session = TPM_HEADER_SIZE;
-	auth->hash_alg = TCG_ALG_SHA256;
-	auth->digest_size = SHA256_DIGEST_SIZE;
+	auth->hash_alg = chip->salt_key->hash_alg;
+	auth->digest_size = tcg_hash_digestsize(auth->hash_alg);
 	auth->salted = true;
 
 	tpm_buf_init(buf, TPM2_ST_NO_SESSIONS, TPM2_CC_START_AUTH_SESS);
 	/* salt key handle */
-	tpm_buf_append_u32(buf, null_key);
+	tpm_buf_append_u32(buf, salt_handle);
 	/* bind key handle */
 	tpm_buf_append_u32(buf, TPM2_RH_NULL);
 	/* nonce caller */
@@ -859,7 +750,7 @@ int tpm2_start_auth_session(struct tpm_chip *chip)
 	/* append encrypted salt and squirrel away unencrypted in auth */
 	rc = tpm_buf_append_salt(buf, chip, auth);
 	if (rc) {
-		tpm2_flush_context(chip, null_key);
+		tpm2_flush_context(chip, salt_handle);
 		return rc;
 	}
 	/* session type (HMAC, audit or policy) */
@@ -878,7 +769,7 @@ int tpm2_start_auth_session(struct tpm_chip *chip)
 	rc = tpm_ret_to_err(tpm_transmit_cmd(chip, 0, "TPM2_StartAuthSession"));
 	if (!rc)
 		rc = tpm2_parse_start_auth_session(auth, buf);
-	tpm2_flush_context(chip, null_key);
+	tpm2_flush_context(chip, salt_handle);
 
 	if (!rc)
 		chip->auth = no_free_ptr(auth);
@@ -886,46 +777,51 @@ int tpm2_start_auth_session(struct tpm_chip *chip)
 }
 EXPORT_SYMBOL(tpm2_start_auth_session);
 
-static int tpm2_create_null_primary(struct tpm_chip *chip)
-{
-	u32 null_key;
-	int rc;
-
-	rc = tpm2_create_primary(chip, TPM2_RH_NULL, &null_key, chip->null_key_name);
-
-	if (rc == TPM2_RC_SUCCESS) {
-		unsigned int offset = 0; /* dummy offset for null key context */
-
-		rc = tpm2_save_context(chip, null_key, chip->null_key_context,
-				       sizeof(chip->null_key_context), &offset);
-		tpm2_flush_context(chip, null_key);
-	}
-
-	return rc;
-}
-
 /**
- * tpm2_sessions_init() - start of day initialization for the sessions code
+ * tpm2_integrity_init() - Create and save the salting primary when requested
  * @chip: TPM chip
  *
- * Derive and context save the null primary and allocate memory in the
- * struct tpm_chip for the authorizations.
- *
- * Return:
- * * 0		- OK
- * * -errno	- A system error
- * * TPM_RC	- A TPM error
+ * Return: 0 on success, a positive TPM response code or a negative error code.
  */
-int tpm2_sessions_init(struct tpm_chip *chip)
+int tpm2_integrity_init(struct tpm_chip *chip)
 {
-	int rc;
+	u32 hierarchy, handle;
+	int crypto_id, hash_alg, rc;
 
-	rc = tpm2_create_null_primary(chip);
-	if (rc) {
-		dev_err(&chip->dev, "null key creation failed with %d\n", rc);
-		return rc;
+	crypto_id = match_string(hash_algo_name, HASH_ALGO__LAST, integrity_hash);
+	hash_alg = crypto_id < 0 ? crypto_id : tpm2_find_hash_alg(crypto_id);
+	if (hash_alg < 0 || !tcg_hash_digestsize(hash_alg)) {
+		dev_err(&chip->dev, "invalid integrity_hash: %s\n", integrity_hash);
+		return -EINVAL;
 	}
 
-	return rc;
+	if (!strcmp(integrity_hierarchy, "off"))
+		return 0;
+
+	if (!strcmp(integrity_hierarchy, "null")) {
+		hierarchy = TPM2_RH_NULL;
+	} else if (!strcmp(integrity_hierarchy, "owner")) {
+		hierarchy = TPM2_RH_OWNER;
+	} else if (!strcmp(integrity_hierarchy, "endorsement")) {
+		hierarchy = TPM2_RH_ENDORSEMENT;
+	} else if (!strcmp(integrity_hierarchy, "platform")) {
+		hierarchy = TPM2_RH_PLATFORM;
+	} else {
+		dev_err(&chip->dev, "invalid integrity_hierarchy: %s\n", integrity_hierarchy);
+		return -EINVAL;
+	}
+
+	struct tpm2_salt_key *key __free(kfree) = kzalloc_obj(*key);
+	if (!key)
+		return -ENOMEM;
+	key->hierarchy = hierarchy;
+	key->hash_alg = hash_alg;
+	rc = tpm2_create_salt_key(chip, key, &handle);
+	if (rc)
+		return rc;
+
+	tpm2_flush_context(chip, handle);
+	chip->salt_key = no_free_ptr(key);
+	return 0;
 }
 #endif /* CONFIG_TCG_TPM2_HMAC */

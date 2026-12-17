@@ -235,8 +235,8 @@ static int tpm2_prepare_parent(struct tpm_chip *chip,
 		if (rc)
 			return tpm_ret_to_err(rc);
 		parent = *primary;
-		name_size = TPM2_NULL_NAME_SIZE;
-	} else if (IS_ENABLED(CONFIG_TCG_TPM2_HMAC)) {
+		name_size = TPM2_H2_NAME_SIZE;
+	} else if (tpm2_integrity_enabled(chip)) {
 		rc = tpm2_read_public(chip, parent, name);
 		if (rc < 0)
 			return rc;
@@ -472,7 +472,7 @@ static int tpm2_unseal_cmd(struct tpm_chip *chip,
 	u8 *data;
 	int rc;
 
-	if (IS_ENABLED(CONFIG_TCG_TPM2_HMAC)) {
+	if (tpm2_integrity_enabled(chip)) {
 		rc = tpm2_read_public(chip, blob_handle, blob_name);
 		if (rc < 0)
 			return rc;

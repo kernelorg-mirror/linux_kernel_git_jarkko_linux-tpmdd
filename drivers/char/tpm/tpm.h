@@ -62,6 +62,7 @@ ssize_t tpm_transmit(struct tpm_chip *chip, u8 *buf, size_t bufsiz);
 int tpm_get_timeouts(struct tpm_chip *);
 int tpm_auto_startup(struct tpm_chip *chip);
 void tpm_dev_exit(struct tpm_chip *chip);
+u8 *tpm_buf_reserve(struct tpm_buf *buf, size_t len);
 
 static inline void tpm_buf_append_empty_auth(struct tpm_buf *buf, u32 handle)
 {
@@ -159,10 +160,21 @@ void tpm_dev_common_exit(void);
 int tpm_buf_fill_hmac_session(struct tpm_chip *chip);
 int tpm_buf_check_hmac_response(struct tpm_chip *chip, int rc);
 
+struct tpm2_salt_key {
+	u32 hierarchy;
+	u16 hash_alg;
+	u16 name_size;
+	u8 name[TPM2_MAX_NAME_SIZE];
+	u8 x[EC_PT_SZ];
+	u8 y[EC_PT_SZ];
+	u8 context[TPM2_MAX_CONTEXT_SIZE];
+};
+
 #ifdef CONFIG_TCG_TPM2_HMAC
-int tpm2_sessions_init(struct tpm_chip *chip);
+int tpm2_create_salt_key(struct tpm_chip *chip, struct tpm2_salt_key *key, u32 *handle);
+int tpm2_integrity_init(struct tpm_chip *chip);
 #else
-static inline int tpm2_sessions_init(struct tpm_chip *chip)
+static inline int tpm2_integrity_init(struct tpm_chip *chip)
 {
 	return 0;
 }

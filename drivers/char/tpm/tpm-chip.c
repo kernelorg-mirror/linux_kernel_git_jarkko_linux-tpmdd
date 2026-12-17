@@ -224,6 +224,7 @@ static void tpm_dev_release(struct device *dev)
 
 	tpm2_space_free(&chip->work_space);
 	kfree_sensitive(chip->auth);
+	kfree(chip->salt_key);
 	kfree(chip);
 }
 
@@ -375,6 +376,9 @@ static int tpm_add_char_device(struct tpm_chip *chip)
 		return rc;
 	}
 
+	/* Leave only the raw device available for firmware updates. */
+	if (tpm_is_firmware_upgrade(chip))
+		return 0;
 	if (add_rm) {
 		dev_t devt = MKDEV(MAJOR(tpm_devt), chip->dev_num + TPM_NUM_DEVICES);
 		struct device *dev;

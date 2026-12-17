@@ -301,17 +301,32 @@ static ssize_t tpm_version_major_show(struct device *dev,
 static DEVICE_ATTR_RO(tpm_version_major);
 
 #ifdef CONFIG_TCG_TPM2_HMAC
-static ssize_t null_name_show(struct device *dev, struct device_attribute *attr,
-			      char *buf)
+static ssize_t integrity_name_show(struct device *dev, struct device_attribute *attr,
+				   char *buf)
 {
-	struct tpm_chip *chip = to_tpm_chip(dev);
-	char *end;
+	const struct tpm2_salt_key *key = to_tpm_chip(dev)->salt_key;
 
-	end = bin2hex(buf, chip->null_key_name, sizeof(chip->null_key_name));
-	*end++ = '\n';
-	return end - buf;
+	*bin2hex(buf, key->name, key->name_size) = '\n';
+	return 2 * key->name_size + 1;
+}
+static DEVICE_ATTR_RO(integrity_name);
+
+static ssize_t null_name_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return integrity_name_show(dev, attr, buf);
 }
 static DEVICE_ATTR_RO(null_name);
+
+static umode_t tpm2_attr_is_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+	const struct tpm2_salt_key *key = to_tpm_chip(kobj_to_dev(kobj))->salt_key;
+
+	if (attr == &dev_attr_null_name.attr && (!key || key->hierarchy != TPM2_RH_NULL))
+		return 0;
+	if (attr == &dev_attr_integrity_name.attr && !key)
+		return 0;
+	return attr->mode;
+}
 #endif
 
 static struct attribute *tpm1_dev_attrs[] = {
@@ -332,6 +347,7 @@ static struct attribute *tpm1_dev_attrs[] = {
 static struct attribute *tpm2_dev_attrs[] = {
 	&dev_attr_tpm_version_major.attr,
 #ifdef CONFIG_TCG_TPM2_HMAC
+	&dev_attr_integrity_name.attr,
 	&dev_attr_null_name.attr,
 #endif
 	NULL
@@ -343,6 +359,9 @@ static const struct attribute_group tpm1_dev_group = {
 
 static const struct attribute_group tpm2_dev_group = {
 	.attrs = tpm2_dev_attrs,
+#ifdef CONFIG_TCG_TPM2_HMAC
+	.is_visible = tpm2_attr_is_visible,
+#endif
 };
 
 struct tpm_pcr_attr {

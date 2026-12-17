@@ -208,3 +208,16 @@ Description:	produces output in compact hex representation for PCR
 
 		  cat /sys/class/tpm/tpm0/pcr-sha256/7
 		  2ED93F199692DC6788EFA6A1FE74514AB9760B2A6CEEAEF6C808C13E4ABB0D42
+
+What:		/sys/class/tpm/tpmX/integrity_name
+Date:		December 2026
+Contact:	linux-integrity@vger.kernel.org
+Description:	Read-only Name of the primary used to salt kernel TPM 2.0
+		sessions. The value is the big-endian two-byte algorithm ID
+		followed by the digest of the TPMT_PUBLIC, encoded as lowercase
+		hexadecimal and terminated by a newline. Only present when
+		bus protection is enabled with tpm.integrity_hierarchy.
+
+What:		/sys/class/tpm/tpmX/null_name
+Contact:	linux-integrity@vger.kernel.org
+Description:	Alias of integrity_name for the NULL hierarchy only.

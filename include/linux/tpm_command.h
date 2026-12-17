@@ -442,7 +442,7 @@ struct tpm2_context {
 
 /* An object Name contains the algorithm ID followed by the public area digest. */
 #define TPM2_MAX_NAME_SIZE	(sizeof(u16) + TPM2_MAX_DIGEST_SIZE)
-#define TPM2_NULL_NAME_SIZE	(sizeof(u16) + SHA256_DIGEST_SIZE)
+#define TPM2_H2_NAME_SIZE	(sizeof(u16) + SHA256_DIGEST_SIZE)
 
 /*
  * The maximum number of PCR banks.

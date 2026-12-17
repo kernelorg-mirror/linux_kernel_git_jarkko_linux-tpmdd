@@ -635,13 +635,13 @@ int tpm2_auto_startup(struct tpm_chip *chip)
 		dev_info(&chip->dev,
 			 "TPM in field failure mode, requires firmware upgrade\n");
 		chip->flags |= TPM_CHIP_FLAG_FIRMWARE_UPGRADE;
-		rc = 0;
+		return 0;
 	}
 
 	if (rc)
 		goto out;
 
-	rc = tpm2_sessions_init(chip);
+	rc = tpm2_integrity_init(chip);
 
 out:
 	/*
@@ -738,249 +738,124 @@ EXPORT_SYMBOL_GPL(tpm2_read_public);
  * primary storage key template. For more information on specific attributes
  * look up "8.3 TPMA_OBJECT (Object Attributes)".
  */
-#define TPM2_OA_NULL_KEY ( \
-	TPM2_OA_NO_DA | \
-	TPM2_OA_FIXED_TPM | \
-	TPM2_OA_FIXED_PARENT | \
-	TPM2_OA_SENSITIVE_DATA_ORIGIN |	\
-	TPM2_OA_USER_WITH_AUTH | \
-	TPM2_OA_DECRYPT | \
-	TPM2_OA_RESTRICTED)
+#define TPM2_OA_PRIMARY (TPM2_OA_NO_DA | TPM2_OA_FIXED_TPM | TPM2_OA_FIXED_PARENT | \
+			 TPM2_OA_SENSITIVE_DATA_ORIGIN | TPM2_OA_USER_WITH_AUTH | \
+			 TPM2_OA_DECRYPT | TPM2_OA_RESTRICTED)
 
-/**
- * tpm2_parse_create_primary() - parse the data returned from TPM_CC_CREATE_PRIMARY
- *
- * @chip:	The TPM the primary was created under
- * @buf:	The response buffer from the chip
- * @handle:	pointer to be filled in with the return handle of the primary
- * @hierarchy:	The hierarchy the primary was created for
- * @name:	pointer to be filled in with the primary key name
- *
- * Return: 0 on success or a negative error code.
- */
-static int tpm2_parse_create_primary(struct tpm_chip *chip, struct tpm_buf *buf,
-				     u32 *handle, u32 hierarchy, u8 *name)
+/* CreatePrimary fills in the unique point but must preserve these fields. */
+struct tpm2_primary_template {
+	__be16 object_type;
+	__be16 name_alg;
+	__be32 object_attributes;
+	__be16 auth_policy_size;
+	__be16 symmetric_alg;
+	__be16 key_bits;
+	__be16 mode;
+	__be16 scheme;
+	__be16 curve_id;
+	__be16 kdf;
+} __packed;
+
+struct tpm2_primary_public {
+	struct tpm2_primary_template template;
+	__be16 x_size;
+	u8 x[EC_PT_SZ];
+	__be16 y_size;
+	u8 y[EC_PT_SZ];
+} __packed;
+
+static int tpm2_validate_primary(struct tpm_chip *chip, off_t offset, u32 hierarchy,
+				 const struct tpm2_primary_template *template,
+				 u8 *name, struct tpm2_salt_key *key)
 {
-	struct tpm_header *head = (struct tpm_header *)buf->data;
-	off_t offset_r = TPM_HEADER_SIZE, offset_t;
-	u32 total_len = be32_to_cpu(head->length);
-	u8 resp_name[TPM2_NULL_NAME_SIZE];
-	u32 val32, param_len, keyhandle;
-#ifdef CONFIG_TCG_TPM2_HMAC
-	const u8 *ec_x, *ec_y;
-#endif
-	int rc = -EIO;
-	u16 val, len;
+	struct tpm_buf *buf = tpm_chip_buf(chip);
+	u16 alg = be16_to_cpu(template->name_alg);
+	unsigned int digest_size = tcg_hash_digestsize(alg);
+	const struct tpm2_primary_public *pub;
+	u8 resp_name[TPM2_MAX_NAME_SIZE];
+	u32 param_len, ticket_hierarchy;
+	union tcg_hash_ctx ctx;
+	u16 tag, len;
+	off_t end;
 
-	/* The response HMAC does not cover the handle. */
-	if (tpm_buf_length(buf) < TPM_HEADER_SIZE + sizeof(keyhandle))
+	if (offset + sizeof(param_len) > buf->length)
 		return -EIO;
-	keyhandle = tpm_buf_read_u32(buf, &offset_r);
-	if (tpm2_handle_mso(keyhandle) != TPM2_MSO_VOLATILE)
+	param_len = tpm_buf_read_u32(buf, &offset);
+	if (param_len > buf->length - offset)
+		return -EINVAL;
+	end = offset + param_len;
+
+	if (offset + sizeof(len) > end)
 		return -EIO;
-	if (total_len < TPM_HEADER_SIZE + 8 || total_len > tpm_buf_length(buf))
-		goto err_inval;
-	param_len = tpm_buf_read_u32(buf, &offset_r);
-	if (param_len > total_len - TPM_HEADER_SIZE - 8)
-		goto err_inval;
+	len = tpm_buf_read_u16(buf, &offset);
+	if (len != sizeof(*pub) || offset + len > end)
+		return -EINVAL;
+	pub = (const struct tpm2_primary_public *)&buf->data[offset];
+	if (memcmp(&pub->template, template, sizeof(*template)) ||
+	    be16_to_cpu(pub->x_size) != sizeof(pub->x) ||
+	    be16_to_cpu(pub->y_size) != sizeof(pub->y))
+		return -EINVAL;
+	offset += len;
 
-	/*
-	 * param_len doesn't include the header, but all the other
-	 * lengths and offsets do, so add it to parm len to make
-	 * the comparisons easier
-	 */
-	param_len += TPM_HEADER_SIZE;
+	/* Skip the creation data and its digest. */
+	if (offset + sizeof(len) > end)
+		return -EIO;
+	len = tpm_buf_read_u16(buf, &offset);
+	offset += len;
+	if (offset + sizeof(len) > end)
+		return -EINVAL;
+	len = tpm_buf_read_u16(buf, &offset);
+	offset += len;
+	if (len != digest_size || offset > end)
+		return -EINVAL;
 
-	len = tpm_buf_read_u16(buf, &offset_r);
-	offset_t = offset_r;
-	offset_r += len;
-	if (offset_r > param_len || offset_r > tpm_buf_length(buf))
-		goto err_inval;
+	/* The TPM chooses the creation ticket's HMAC algorithm. */
+	if (offset + sizeof(tag) + sizeof(ticket_hierarchy) + sizeof(len) > end)
+		return -EIO;
+	tag = tpm_buf_read_u16(buf, &offset);
+	ticket_hierarchy = tpm_buf_read_u32(buf, &offset);
+	len = tpm_buf_read_u16(buf, &offset);
+	offset += len;
+	if (tag != TPM2_ST_CREATION || ticket_hierarchy != hierarchy || offset > end)
+		return -EINVAL;
 
-	/*
-	 * Now we have the public area, compute the name of the object.
-	 */
-	put_unaligned_be16(TCG_ALG_SHA256, resp_name);
-	sha256(&buf->data[offset_t], len, resp_name + 2);
+	if (offset + sizeof(len) > end)
+		return -EIO;
+	len = tpm_buf_read_u16(buf, &offset);
+	if (offset + len != end || len != sizeof(alg) + digest_size)
+		return -EINVAL;
 
-	/* validate the public key */
-	val = tpm_buf_read_u16(buf, &offset_t);
-
-	/* key type (must be what we asked for) */
-	if (val != TCG_ALG_ECC)
-		goto err_inval;
-
-	val = tpm_buf_read_u16(buf, &offset_t);
-
-	/* name algorithm */
-	if (val != TCG_ALG_SHA256)
-		goto err_inval;
-
-	val32 = tpm_buf_read_u32(buf, &offset_t);
-
-	/* object properties */
-	if (val32 != TPM2_OA_NULL_KEY)
-		goto err_inval;
-
-	/* auth policy (empty) */
-	val = tpm_buf_read_u16(buf, &offset_t);
-	if (val != 0)
-		goto err_inval;
-
-	/* symmetric key parameters */
-	val = tpm_buf_read_u16(buf, &offset_t);
-	if (val != TCG_ALG_AES)
-		goto err_inval;
-
-	/* symmetric key length */
-	val = tpm_buf_read_u16(buf, &offset_t);
-	if (val != AES_KEYSIZE_128 * BITS_PER_BYTE)
-		goto err_inval;
-
-	/* symmetric encryption scheme */
-	val = tpm_buf_read_u16(buf, &offset_t);
-	if (val != TCG_ALG_CFB)
-		goto err_inval;
-
-	/* signing scheme */
-	val = tpm_buf_read_u16(buf, &offset_t);
-	if (val != TCG_ALG_NULL)
-		goto err_inval;
-
-	/* ECC Curve */
-	val = tpm_buf_read_u16(buf, &offset_t);
-	if (val != TPM2_ECC_NIST_P256)
-		goto err_inval;
-
-	/* KDF Scheme */
-	val = tpm_buf_read_u16(buf, &offset_t);
-	if (val != TCG_ALG_NULL)
-		goto err_inval;
-
-	/* extract public key (x and y points) */
-	val = tpm_buf_read_u16(buf, &offset_t);
-	if (val != EC_PT_SZ || offset_t + val > offset_r)
-		goto err_inval;
-#ifdef CONFIG_TCG_TPM2_HMAC
-	ec_x = &buf->data[offset_t];
-#endif
-	offset_t += val;
-
-	val = tpm_buf_read_u16(buf, &offset_t);
-	if (val != EC_PT_SZ || offset_t + val > offset_r)
-		goto err_inval;
-#ifdef CONFIG_TCG_TPM2_HMAC
-	ec_y = &buf->data[offset_t];
-#endif
-	offset_t += val;
-
-	/* should have exactly consumed the TPM2B public structure */
-	if (offset_t != offset_r)
-		goto err_inval;
-
-	/* creation data (skip) */
-	len = tpm_buf_read_u16(buf, &offset_r);
-	offset_r += len;
-	if (offset_r > param_len)
-		goto err_inval;
-
-	/* creation digest (must be sha256) */
-	len = tpm_buf_read_u16(buf, &offset_r);
-	offset_r += len;
-	if (len != SHA256_DIGEST_SIZE || offset_r > param_len)
-		goto err_inval;
-
-	/* TPMT_TK_CREATION follows */
-	/* tag, must be TPM_ST_CREATION (0x8021) */
-	val = tpm_buf_read_u16(buf, &offset_r);
-	if (val != TPM2_ST_CREATION || offset_r > param_len)
-		goto err_inval;
-
-	/* hierarchy */
-	val32 = tpm_buf_read_u32(buf, &offset_r);
-	if (val32 != hierarchy || offset_r > param_len)
-		goto err_inval;
-
-	/* the ticket digest HMAC (might not be sha256) */
-	len = tpm_buf_read_u16(buf, &offset_r);
-	offset_r += len;
-	if (offset_r > param_len)
-		goto err_inval;
-
-	/*
-	 * finally we have the name, which is a sha256 digest plus a 2
-	 * byte algorithm type
-	 */
-	len = tpm_buf_read_u16(buf, &offset_r);
-	if (offset_r + len != param_len + 8 || len != sizeof(resp_name))
-		goto err_inval;
-	if (offset_r + len > tpm_buf_length(buf))
-		goto err;
-
-	if (memcmp(resp_name, &buf->data[offset_r], sizeof(resp_name)) != 0) {
+	/* Compute the Name over the entire TPMT_PUBLIC, including the point. */
+	put_unaligned_be16(alg, resp_name);
+	tcg_hash_init(alg, &ctx);
+	tcg_hash_update(alg, &ctx, pub, sizeof(*pub));
+	tcg_hash_final(alg, &ctx, resp_name + sizeof(alg));
+	if (memcmp(resp_name, &buf->data[offset], len)) {
 		dev_err(&chip->dev, "primary key name comparison failed\n");
-		goto err_inval;
+		return -EINVAL;
 	}
 
-#ifdef CONFIG_TCG_TPM2_HMAC
-	if (hierarchy == TPM2_RH_NULL) {
-		if (name == chip->null_key_name) {
-			memcpy(chip->null_ec_key_x, ec_x, EC_PT_SZ);
-			memcpy(chip->null_ec_key_y, ec_y, EC_PT_SZ);
-		} else if (memcmp(chip->null_key_name, resp_name, sizeof(resp_name)) != 0) {
-			dev_err(&chip->dev, "NULL Seed name comparison failed\n");
-			goto err_inval;
-		}
+	if (key && !key->name_size) {
+		memcpy(key->x, pub->x, sizeof(pub->x));
+		memcpy(key->y, pub->y, sizeof(pub->y));
+		memcpy(key->name, resp_name, len);
+		key->name_size = len;
+	} else if (key && memcmp(key->name, resp_name, len)) {
+		dev_err(&chip->dev, "salting primary Name changed\n");
+		return -EKEYREJECTED;
 	}
-#endif
 
 	if (name)
-		memcpy(name, resp_name, sizeof(resp_name));
-
-	if (handle)
-		*handle = keyhandle;
-	else
-		tpm2_flush_context(chip, keyhandle);
-
+		memcpy(name, resp_name, len);
 	return 0;
-
-err_inval:
-	rc = -EINVAL;
-err:
-	tpm2_flush_context(chip, keyhandle);
-	return rc;
 }
 
-/**
- * tpm2_create_primary() - create a primary key using a fixed P-256 template
- *
- * @chip:      the TPM chip to create under
- * @hierarchy: The hierarchy handle to create under
- * @handle:    Optional output for the transient handle
- * @name:      Optional output buffer of at least %TPM2_NULL_NAME_SIZE bytes
- *
- * The caller must flush the returned handle with tpm2_flush_context().
- * If @handle is NULL the handle is flushed internally.
- *
- * Context: Sleepable context with chip operations held via tpm_try_get_ops().
- *
- * For platforms that might not have a persistent primary, this can be
- * used to create one quickly on the fly (it uses Elliptic Curve not
- * RSA, so even slow TPMs can create one fast).  The template uses the
- * TCG mandated H one for non-endorsement ECC primaries, i.e. P-256
- * elliptic curve (the only current one all TPM2s are required to
- * have) a sha256 name hash and no policy.
- *
- * Return: 0 on success, a positive TPM response code or a negative error code.
- */
-int tpm2_create_primary(struct tpm_chip *chip, u32 hierarchy, u32 *handle, u8 *name)
+static int __tpm2_create_primary(struct tpm_chip *chip, u32 hierarchy, u32 *handle,
+				 u8 *name, struct tpm2_salt_key *key)
 {
-	/*
-	 * User space must be able to recreate and certify the NULL primary.
-	 * Follow TCG TPM v2.0 Provisioning Guidance for the SRK ECC key H
-	 * template (H has zero size unique points).
-	 */
-	static const struct {
+	/* Only the salting primary may override the H-2 Name algorithm. */
+	u16 alg = key ? key->hash_alg : TCG_ALG_SHA256;
+	const struct {
 		struct {
 			__be16 size;
 			struct {
@@ -991,24 +866,9 @@ int tpm2_create_primary(struct tpm_chip *chip, u32 hierarchy, u32 *handle, u8 *n
 		struct {
 			__be16 size;
 			struct {
-				__be16 object_type;
-				__be16 name_alg;
-				__be32 object_attributes;
-				__be16 auth_policy_size;
-				struct {
-					struct {
-						__be16 algorithm;
-						__be16 key_bits;
-						__be16 mode;
-					} __packed symmetric;
-					__be16 scheme;
-					__be16 curve_id;
-					__be16 kdf;
-				} __packed parameters;
-				struct {
-					__be16 x_size;
-					__be16 y_size;
-				} __packed unique;
+				struct tpm2_primary_template template;
+				__be16 x_size;
+				__be16 y_size;
 			} __packed public_area;
 		} __packed in_public;
 		__be16 outside_info_size;
@@ -1016,28 +876,26 @@ int tpm2_create_primary(struct tpm_chip *chip, u32 hierarchy, u32 *handle, u8 *n
 	} __packed body = {
 		.in_sensitive.size = cpu_to_be16(sizeof(body.in_sensitive.sensitive)),
 		.in_public.size = cpu_to_be16(sizeof(body.in_public.public_area)),
-		.in_public.public_area = {
+		.in_public.public_area.template = {
 			.object_type = cpu_to_be16(TCG_ALG_ECC),
-			.name_alg = cpu_to_be16(TCG_ALG_SHA256),
-			.object_attributes = cpu_to_be32(TPM2_OA_NULL_KEY),
-			.parameters = {
-				.symmetric = {
-					.algorithm = cpu_to_be16(TCG_ALG_AES),
-					.key_bits = cpu_to_be16(AES_KEYSIZE_128 * BITS_PER_BYTE),
-					.mode = cpu_to_be16(TCG_ALG_CFB),
-				},
-				.scheme = cpu_to_be16(TCG_ALG_NULL),
-				.curve_id = cpu_to_be16(TPM2_ECC_NIST_P256),
-				.kdf = cpu_to_be16(TCG_ALG_NULL),
-			},
+			.name_alg = cpu_to_be16(alg),
+			.object_attributes = cpu_to_be32(TPM2_OA_PRIMARY),
+			.symmetric_alg = cpu_to_be16(TCG_ALG_AES),
+			.key_bits = cpu_to_be16(AES_KEYSIZE_128 * BITS_PER_BYTE),
+			.mode = cpu_to_be16(TCG_ALG_CFB),
+			.scheme = cpu_to_be16(TCG_ALG_NULL),
+			.curve_id = cpu_to_be16(TPM2_ECC_NIST_P256),
+			.kdf = cpu_to_be16(TCG_ALG_NULL),
 		},
 	};
 	static_assert(sizeof(body) == 40);
-	bool protect = IS_ENABLED(CONFIG_TCG_TPM2_HMAC) && hierarchy != TPM2_RH_NULL;
+	bool protect = !key && tpm2_integrity_enabled(chip);
 	struct tpm_buf *buf = tpm_chip_buf(chip);
+	off_t offset = TPM_HEADER_SIZE;
+	u32 keyhandle;
 	int rc;
 
-	/* The NULL primary bootstraps the salted session itself. */
+	/* The salting primary cannot protect its own creation or recovery. */
 	if (protect) {
 		rc = tpm2_start_auth_session(chip);
 		if (rc)
@@ -1062,6 +920,55 @@ int tpm2_create_primary(struct tpm_chip *chip, u32 hierarchy, u32 *handle, u8 *n
 	if (rc)
 		return rc;
 
-	return tpm2_parse_create_primary(chip, buf, handle, hierarchy, name);
+	/* The response HMAC does not cover the handle. */
+	if (offset + sizeof(keyhandle) > buf->length)
+		return -EIO;
+	keyhandle = tpm_buf_read_u32(buf, &offset);
+	if (tpm2_handle_mso(keyhandle) != TPM2_MSO_VOLATILE)
+		return -EIO;
+
+	rc = tpm2_validate_primary(chip, offset, hierarchy,
+				   &body.in_public.public_area.template, name, key);
+	if (!rc && handle)
+		*handle = keyhandle;
+	else
+		tpm2_flush_context(chip, keyhandle);
+	return rc;
+}
+
+#ifdef CONFIG_TCG_TPM2_HMAC
+int tpm2_create_salt_key(struct tpm_chip *chip, struct tpm2_salt_key *key, u32 *handle)
+{
+	unsigned int offset = 0;
+	int rc;
+
+	rc = __tpm2_create_primary(chip, key->hierarchy, handle, NULL, key);
+	if (rc)
+		return rc;
+
+	rc = tpm2_save_context(chip, *handle, key->context, sizeof(key->context), &offset);
+	if (rc)
+		tpm2_flush_context(chip, *handle);
+	return rc;
+}
+#endif
+
+/**
+ * tpm2_create_primary() - Create an H-2 P-256 storage primary
+ * @chip: TPM chip to use
+ * @hierarchy: Hierarchy handle to create under
+ * @handle: Optional output for the transient handle
+ * @name: Optional output buffer of at least %TPM2_H2_NAME_SIZE bytes
+ *
+ * The caller must flush the returned handle with tpm2_flush_context().
+ * If @handle is NULL the handle is flushed internally.
+ *
+ * Context: Sleepable context with chip operations held via tpm_try_get_ops().
+ *
+ * Return: 0 on success, a positive TPM response code or a negative error code.
+ */
+int tpm2_create_primary(struct tpm_chip *chip, u32 hierarchy, u32 *handle, u8 *name)
+{
+	return __tpm2_create_primary(chip, hierarchy, handle, name, NULL);
 }
 EXPORT_SYMBOL_GPL(tpm2_create_primary);
