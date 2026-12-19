@@ -110,7 +110,7 @@ int tpm_buf_append_name(struct tpm_chip *chip, u32 handle,
 #endif
 
 	if (!tpm2_chip_auth(chip)) {
-		tpm_buf_append_handle(buf, handle);
+		tpm_buf_append_u32(buf, handle);
 		return 0;
 	}
 
@@ -144,11 +144,25 @@ err:
 }
 EXPORT_SYMBOL_GPL(tpm_buf_append_name);
 
-static void tpm_buf_append_auth(struct tpm_buf *buf, const u8 *passphrase, int passphrase_len)
+static void tpm_buf_append_auth(struct tpm_chip *chip, const u8 *passphrase,
+				int passphrase_len)
 {
-	/* offset tells us where the sessions area begins */
-	int offset = buf->handles * 4 + TPM_HEADER_SIZE;
+	struct tpm_buf *buf = tpm_chip_buf(chip);
+	struct tpm_header *head = (struct tpm_header *)buf->data;
+	u32 cc = be32_to_cpu(head->ordinal);
 	u32 len = 9 + passphrase_len;
+	int offset, i;
+
+	i = tpm2_find_cc(chip, cc);
+	if (i < 0) {
+		dev_err(&chip->dev, "command 0x%08x not found\n", cc);
+		buf->flags |= TPM_BUF_INVALID;
+		return;
+	}
+
+	/* The sessions area begins after the command handles. */
+	offset = TPM_HEADER_SIZE + 4 *
+		 ((chip->cc_attrs_tbl[i] >> TPM2_CC_ATTR_CHANDLES) & GENMASK(2, 0));
 
 	if (tpm_buf_length(buf) != offset) {
 		/* not the first session so update the existing length */
@@ -183,15 +197,15 @@ static void tpm_buf_append_auth(struct tpm_buf *buf, const u8 *passphrase, int p
 void tpm_buf_append_hmac_session(struct tpm_chip *chip, u8 attributes,
 				 const u8 *passphrase, int passphrase_len)
 {
-	struct tpm_buf *buf = tpm_chip_buf(chip);
 #ifdef CONFIG_TCG_TPM2_HMAC
+	struct tpm_buf *buf = tpm_chip_buf(chip);
 	u8 nonce[SHA256_DIGEST_SIZE];
 	struct tpm2_auth *auth;
 	u32 len;
 #endif
 
 	if (!IS_ENABLED(CONFIG_TCG_TPM2_HMAC)) {
-		tpm_buf_append_auth(buf, passphrase, passphrase_len);
+		tpm_buf_append_auth(chip, passphrase, passphrase_len);
 		return;
 	}
 

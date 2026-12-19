@@ -34,8 +34,7 @@ enum tpm_buf_flags {
  * A buffer for constructing and parsing TPM commands and responses.
  */
 struct tpm_buf {
-	u8 flags;
-	u8 handles;
+	u16 flags;
 	u16 length;
 	u8 data[];
 };
@@ -51,6 +50,5 @@ bool __must_check tpm_buf_read_u16(const struct tpm_buf *buf, off_t *offset,
 				   u16 *value);
 bool __must_check tpm_buf_read_u32(const struct tpm_buf *buf, off_t *offset,
 				   u32 *value);
-void tpm_buf_append_handle(struct tpm_buf *buf, u32 handle);
 
 #endif
